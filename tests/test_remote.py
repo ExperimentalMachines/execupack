@@ -218,3 +218,11 @@ def test_vulkan_files_are_built_only_from_solved_codes_in_the_xnnpack_window_job
     release_step = text[text.rindex("- name:", 0, release_gpu) : release_gpu]
     assert "steps.release_xnnpack.outcome == 'success'" in release_step
     assert "(!inputs.publish_hf || steps.publish_vulkan.outcome == 'success')" in release_step
+
+
+def test_only_the_export_reads_another_runs_codes_and_the_solve_uploads_its_own():
+    text = (settings.ROOT / ".github/workflows/export-mtk.yml").read_text(encoding="utf-8")
+    upload = text.split("actions/upload-artifact")[1].split("- uses:")[0]
+    download = text.split("actions/download-artifact")[1].split("- name:")[0]
+    assert "name: mtk-gptq-${{ github.run_id }}" in upload and "run-id" not in upload
+    assert "run-id: ${{ inputs.codes_from_run || github.run_id }}" in download
