@@ -1,9 +1,9 @@
 diff --git a/examples/mediatek/aot_utils/llm_utils/kv8.py b/examples/mediatek/aot_utils/llm_utils/kv8.py
 new file mode 100644
-index 0000000..9b203b5
+index 0000000..d6759c8
 --- /dev/null
 +++ b/examples/mediatek/aot_utils/llm_utils/kv8.py
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,483 @@
 +# execupack: an 8-bit KV cache for the MediaTek LLM exports, kept as int8 in the runner's memory.
 +#
 +# Enabled by MTK_KV_BITS=8 in the export's environment; without it every function here is a
@@ -413,15 +413,53 @@ index 0000000..9b203b5
 +    def convert_to_mlir(self):
 +        mlir = self._real.convert_to_mlir()
 +        # What the compiled model's signature says about the cache, for the export's log
-+        # (preprocess silences stdout around this call).
-+        head = next((line for line in mlir.splitlines() if "func" in line and "(" in line), "")
-+        print(f"kv8: converter signature: {head[:2000]}", file=sys.stderr)
++        # (preprocess silences stdout around this call). The converter returns bytes.
++        text = mlir.decode("utf-8", "replace") if isinstance(mlir, (bytes, bytearray)) else str(mlir)
++        head = next((line for line in text.splitlines() if "func" in line and "(" in line), "")
++        print(f"kv8: converter signature: {head[:3000]}", file=sys.stderr)
 +        return mlir
 +
 +
++def _cache_io_op(node: Node) -> bool:
++    """A dequantize reading an int8 graph input, or an int8 quantize the graph outputs: the ends of
++    the int8 cache, which preprocess turns into the pairs mtk_converter folds (step 2). Its support
++    check judges them as it judged the converter, as lone ops, and would leave them out of the
++    delegate and split the method (second Blacksmith run, 2026-11-30: 2 of 20 caches delegated)."""
++    if _is(node, _DQ):
++        source = node.args[0]
++        val = source.meta.get("val") if isinstance(source, Node) else None
++        return source.op == "placeholder" and val is not None and val.dtype == torch.int8
++    if _is(node, _Q):
++        return node.args[5] == torch.int8 and any(u.op == "output" for u in node.users)
++    return False
++
++
 +def install_preprocess() -> None:
-+    """While MTK_KV_BITS=8, run NeuropilotBackend.preprocess on the converter form (step 2)."""
++    """While MTK_KV_BITS=8, delegate the int8 cache's ends and run NeuropilotBackend.preprocess on
++    the converter form (step 2)."""
++    from executorch.backends.mediatek import partitioner as partitioner_module
 +    from executorch.backends.mediatek import preprocess as module
++
++    support = partitioner_module.NeuropilotOperatorsSupport
++    if not getattr(support, "_kv8", False):
++        judged = support.is_node_supported
++        refused = set()
++
++        def is_node_supported(self, submodules, node):
++            if judged(self, submodules, node):
++                return True
++            if node.op != "call_function":
++                return False
++            if _cache_io_op(node):
++                return True
++            key = getattr(node.target, "__name__", str(node.target))
++            if key not in refused:
++                refused.add(key)
++                print(f"kv8: not delegated: {key} (first: {node.name})", file=sys.stderr)
++            return False
++
++        support.is_node_supported = is_node_supported
++        support._kv8 = True
 +
 +    backend = module.NeuropilotBackend
 +    if getattr(backend, "_kv8", False):
