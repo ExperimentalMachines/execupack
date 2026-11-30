@@ -309,6 +309,19 @@ calling ExecuTorch's own script in compile-only mode:
   93% top-1 against Hugging Face. `mediatek-rope-theta.patch` fixes both; Qwen3-0.6B,
   Llama-3.2-1B and SmolLM2-135M then match Hugging Face exactly, and the export refuses a
   tree without it.
+- **W4 A16 KV8, the target recipe** (branch `mtk-w4a16kv8`, 2026-12-01): 4-bit weights solved
+  with GPTQ on NeuroPilot's own per-row grid (`pipeline/mtk_gptq.py`, `mtk-solve`, once per model
+  on a Blacksmith ARM runner; extremes pinned so MediaTek's observer recovers the solve's codes
+  exactly), 16-bit activations, and an 8-bit KV cache that the runner holds as int8 (Qualcomm's
+  `annotate_kv_8bit` design; `mediatek-kv8.patch`, findings 50 and 51). 8-bit activations were
+  ruled out on the literature: per-tensor int8 activations lose the bulk of the values to the
+  outliers (Qwen3-1.7B: a peak of 14,208 against a median of 4.19). The cache costs a quarter
+  of fp32's in memory (Qwen3-1.7B at 4k: 235 MB instead of 940). Built for **MT6989** on
+  Blacksmith x86 runners for all 13 MediaTek models at 2k, and at 4k for those up to 1.7B,
+  published to `mtk/mt6989/` as `*-neuropilot-a16w4kv8-gptq-*`. Each variant's `runner` says
+  `cache_type: int8` and lists every cache's scale (`kv_quant`); the OpenWeights engine reads
+  only fp32 caches as of this date, so the app lists these bundles before it can run them.
+  Quality on the NPU is unmeasured: the structural check is all a host can do.
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,
