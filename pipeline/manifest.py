@@ -359,6 +359,20 @@ def readme(repo_id: str, reports: list[dict], hub_tags: list[str], license_files
                 "yet; a runner has to build both. With one table for every layer this model was measured "
                 "far from Hugging Face's (perplexity 22.7 against 9.6, fp32); with both it matches exactly.",
             ]
+        if any(r["runner"].get("cache_type") == "int8" for r in mtk):
+            # mediatek-kv8.patch: the cache inputs and outputs are int8 tensors, and an fp32
+            # reader (MediaTek's sample scripts' --cache_type=fp32, the OpenWeights engine as of
+            # 2026-12-01) misreads them, so the card says how to drive them.
+            out += [
+                "",
+                "Variants whose `runner` says `cache_type: int8` keep the KV cache in 8 bits, as int8 "
+                "tensors in and out of every chunk (16-bit activations elsewhere): pass "
+                "`--cache_type=int8` to MediaTek's runner. Each attention layer's keys and values have "
+                "one scale (zero point 0) shared by the cache input and the output that becomes it, so a "
+                "runner copies outputs to inputs unchanged; `kv_quant` lists each chunk's int8 inputs and "
+                "outputs by position with their scales, for a runner that hands the cache to another "
+                "engine. A runner that reads the cache as fp32 cannot run these files.",
+            ]
         limits = sorted({line for r in mtk for line in r.get("limits", [])})
         if limits:
             out += ["", *limits]

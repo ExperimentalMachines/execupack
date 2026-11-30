@@ -683,3 +683,75 @@ def test_the_runs_copy_never_overlaps_the_scripts_it_copies(tmp_path):
     assert (scripts / "model_export_scripts" / "gemma.py").exists()  # untouched
     with pytest.raises(export_mtk.ExportError, match="overlaps"):
         export_mtk.private_examples(tmp_path, work)  # the copy would land inside the scripts
+
+
+def test_the_kv8_patch_wires_every_mediatek_script_and_applies_after_the_patch_that_creates_lfm2():
+    patches = settings.ROOT / "third_party/executorch/patches"
+    kv8 = (patches / "mediatek-kv8.patch").read_text(encoding="utf-8")
+    assert "+++ b/examples/mediatek/aot_utils/llm_utils/kv8.py" in kv8
+    added = [line[1:].strip() for line in kv8.splitlines() if line.startswith("+")]
+    for script in export_mtk.KV8_SCRIPTS:
+        assert f"+++ b/examples/mediatek/model_export_scripts/{script}" in kv8
+    assert added.count(export_mtk.KV8_MARKER) == len(export_mtk.KV8_SCRIPTS)
+    series = [
+        line.strip()
+        for line in (patches / "series").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert sorted(series) == sorted(p.name for p in patches.glob("mediatek-*.patch"))
+    assert series.index("mediatek-lfm2.patch") < series.index("mediatek-kv8.patch")
+    setup = (settings.ROOT / "scripts/mtk-setup.sh").read_text(encoding="utf-8")
+    assert "third_party/executorch/patches/series" in setup
+
+
+def test_kv_bits_takes_8_or_nothing(monkeypatch):
+    monkeypatch.delenv("MTK_KV_BITS", raising=False)
+    assert export_mtk.kv_bits() is None
+    monkeypatch.setenv("MTK_KV_BITS", "8")
+    assert export_mtk.kv_bits() == 8
+    monkeypatch.setenv("MTK_KV_BITS", "4")
+    with pytest.raises(export_mtk.ExportError, match="only 8"):
+        export_mtk.kv_bits()
+
+
+def test_the_file_names_say_kv8_and_gptq_and_still_read_as_neuropilot_in_the_app():
+    label = export_mtk.weights_label("A16W4", 8, True)
+    assert label == "A16W4KV8-GPTQ"
+    assert export_mtk.weights_label("A16W4", None, False) == "A16W4"
+    name = naming.mtk_chunk_file("Qwen/Qwen3-1.7B", label, 2048, 0, 4)
+    assert name == "Qwen3-1.7B-neuropilot-a16w4kv8-gptq-2k-chunk1of4.pte"
+    repo = naming.output_repo("Qwen/Qwen3-1.7B", "experimentalmachines", "-ExecuTorch")
+    assert naming.check_app_rules(repo, f"mtk/mt6989/{name}", "mtk") == []
+
+
+def test_read_kv_quant_wants_every_chunks_scales_with_an_output_per_input(tmp_path):
+    entry = {"chunk": 0, "dtype": "int8", "inputs": [{"index": 3, "scale": 0.02, "zero_point": 0}],
+             "outputs": [{"index": 1, "scale": 0.02, "zero_point": 0, "input": "cache_0"}]}  # fmt: skip
+    (tmp_path / "kv-quant-0.json").write_text(json.dumps(entry))
+    assert export_mtk.read_kv_quant(tmp_path, 1) == [
+        {"chunk": 0, "inputs": entry["inputs"], "outputs": entry["outputs"]}
+    ]
+    with pytest.raises(export_mtk.ExportError, match="kv-quant-1.json"):
+        export_mtk.read_kv_quant(tmp_path, 2)
+    (tmp_path / "kv-quant-0.json").write_text(json.dumps({**entry, "outputs": []}))
+    with pytest.raises(export_mtk.ExportError, match="1 cache inputs and 0 cache outputs"):
+        export_mtk.read_kv_quant(tmp_path, 1)
+
+
+def test_codes_solved_from_another_revision_are_refused(tmp_path):
+    (tmp_path / "mtk-gptq.json").write_text(json.dumps({"revision": "old"}))
+    with pytest.raises(export_mtk.ExportError, match="solved from revision old"):
+        export_mtk.apply_gptq("python", tmp_path, tmp_path, "qwen3", "new", tmp_path)
+    with pytest.raises(export_mtk.ExportError, match="no mtk-gptq.json"):
+        export_mtk.apply_gptq("python", tmp_path / "missing", tmp_path, "qwen3", "new", tmp_path)
+
+
+def test_the_card_says_how_to_drive_an_int8_cache_and_only_then():
+    fp32 = manifest.readme("experimentalmachines/Qwen3-0.6B-ExecuTorch", [mtk_report()], [], [])
+    assert "cache_type: int8" not in fp32
+    kv8 = mtk_report()
+    kv8["runner"] = {**kv8["runner"], "cache_type": "int8", "kv_quant": [{"chunk": 0, "inputs": [], "outputs": []}]}
+    text = manifest.readme("experimentalmachines/Qwen3-0.6B-ExecuTorch", [kv8], [], [])
+    assert "`--cache_type=int8`" in text and "cannot run these files" in text
+    # config.json hands the runner block, scales included, to the app as it is.
+    assert manifest.backend_config(kv8)["variants"][0]["runner"]["kv_quant"] == kv8["runner"]["kv_quant"]

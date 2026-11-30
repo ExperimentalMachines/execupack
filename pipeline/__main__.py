@@ -324,6 +324,37 @@ SOLVE_BYTES_PER_PARAM = 12
 SOLVE_FLOOR_BYTES = 16 * 2**30
 
 
+def _mtk_solve(args) -> int:
+    from pipeline import mtk_gptq
+
+    report = mtk_gptq.run(args.model, args.revision, Path(args.out), Path(args.work), head=not args.no_head)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+# Blacksmith ARM tiers for the MediaTek GPTQ solve (export-mtk.yml), smallest first, with the RAM
+# each has; a solve needs about SOLVE_BYTES_PER_PARAM, and 85% of RAM is what it may plan on.
+MTK_SOLVE_RUNNERS = (
+    ("blacksmith-8vcpu-ubuntu-2404-arm", 32_000_000_000),
+    ("blacksmith-16vcpu-ubuntu-2404-arm", 64_000_000_000),
+    ("blacksmith-32vcpu-ubuntu-2404-arm", 128_000_000_000),
+)
+
+
+def _mtk_solve_runner(args) -> int:
+    """The smallest Blacksmith ARM runner that holds the MediaTek GPTQ solve."""
+    from pipeline import hub
+
+    source = hub.fetch(args.model, args.revision)
+    need = max(SOLVE_FLOOR_BYTES, SOLVE_BYTES_PER_PARAM * (source.total_params or 0))
+    for label, ram in MTK_SOLVE_RUNNERS:
+        if need <= ram * 0.85:
+            print(label)
+            return 0
+    print(f"the solve needs {need:,} B, more than {MTK_SOLVE_RUNNERS[-1][0]} has", file=sys.stderr)
+    return 2
+
+
 def _solve_memory(args) -> int:
     """MiB for the solve's Modal Sandbox, from the model's parameter count."""
     from pipeline import hub, remote, settings
@@ -524,6 +555,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     solve.add_argument("--allow-base", action="store_true", help=ALLOW_BASE)
     solve.set_defaults(func=_solve)
+
+    mtk_solve = commands.add_parser(
+        "mtk-solve", help="GPTQ onto MediaTek's 4-bit grid once per model (pipeline/mtk_gptq.py), for every window"
+    )
+    mtk_solve.add_argument("model")
+    mtk_solve.add_argument("--revision", default="main")
+    mtk_solve.add_argument("--out", default="mtk-codes", help="folder for codes.safetensors and mtk-gptq.json")
+    mtk_solve.add_argument("--work", default="work")
+    mtk_solve.add_argument("--no-head", action="store_true", help="leave the output head to plain rounding")
+    mtk_solve.set_defaults(func=_mtk_solve)
+
+    mtk_solve_runner = commands.add_parser("mtk-solve-runner", help="the Blacksmith runner an mtk-solve needs")
+    mtk_solve_runner.add_argument("model")
+    mtk_solve_runner.add_argument("--revision", default="main")
+    mtk_solve_runner.set_defaults(func=_mtk_solve_runner)
 
     vulkan = commands.add_parser("export-vulkan", help="download, convert, export a Vulkan (GPU) .pte")
     vulkan.add_argument("model")

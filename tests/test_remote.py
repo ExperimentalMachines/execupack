@@ -80,14 +80,16 @@ def test_the_workflow_sends_each_window_to_modal_with_its_own_memory(workflow):
     assert "./.github/actions/setup-export" not in text
 
 
-def test_the_mediatek_workflow_sends_each_window_with_its_memory_cores_and_minutes():
+def test_the_mediatek_workflow_runs_each_window_on_the_blacksmith_tier_it_was_sized_for():
+    # Branch mtk-w4a16kv8: on Blacksmith, not Modal (main's version sends a Sandbox per window).
     text = (settings.ROOT / ".github/workflows/export-mtk.yml").read_text(encoding="utf-8")
-    assert '--memory-mib "$MEMORY_MIB" --cpu "$CORES" --timeout-minutes "$SANDBOX_MINUTES"' in text
-    assert "--mtk-tools requirements/mtk-tools.txt" in text
-    assert "bash scripts/mtk-setup.sh &&" in text
-    assert "./.github/actions/setup-export" not in text
-    # The job outlives the longest Sandbox, within the 360 minutes a GitHub-hosted job may run.
-    assert max(minutes for _, _, minutes in export_mtk.MODAL_SHAPES) < 350
+    assert "runs-on: ${{ matrix.entry.runner }}" in text
+    assert 'swap-gib: "${{ matrix.entry.swap_gib }}"' in text
+    assert 'TOOL_PYTHON="$tool_python" bash scripts/mtk-setup.sh' in text
+    # The GPTQ codes are solved once and every window's job reads them.
+    assert "python -m pipeline mtk-solve" in text
+    assert 'echo "MTK_WEIGHTS_FROM=$WORK_DIR/mtk-codes"' in text
+    assert "MTK_KV_BITS: ${{ inputs.kv_bits }}" in text
     assert "timeout-minutes: 350" in text
 
 

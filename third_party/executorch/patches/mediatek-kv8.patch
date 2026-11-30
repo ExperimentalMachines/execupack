@@ -1,0 +1,478 @@
+diff --git a/examples/mediatek/aot_utils/llm_utils/kv8.py b/examples/mediatek/aot_utils/llm_utils/kv8.py
+new file mode 100644
+index 0000000..71520c8
+--- /dev/null
++++ b/examples/mediatek/aot_utils/llm_utils/kv8.py
+@@ -0,0 +1,280 @@
++# execupack: an 8-bit KV cache for the MediaTek LLM exports, kept as int8 in the runner's memory.
++#
++# Enabled by MTK_KV_BITS=8 in the export's environment; without it every function here is a
++# no-op and the export is MediaTek's own. Modelled on Qualcomm's recipe for the same graphs
++# (backends/qualcomm/quantizer/custom_annotation.py, annotate_kv_8bit, which the 16a4w
++# recipes of examples/qualcomm/oss_scripts/llama use with an 8-bit KV I/O).
++#
++# Every attention layer of these models (models/llm_models/modeling_*.py) does
++#
++#     key = cat([past_key, new_key], dim=2)        # past_key: a graph input, (b, kv, c, d)
++#     ...attention over key...
++#     return key[:, :, q_len:, :]                  # the next call's past_key, a graph output
++#
++# and the same for values. NeuropilotQuantizer gives the cache input the activation precision
++# (16 bits at A16W4) and leaves the cat unannotated. Here the cache input, the new keys or
++# values and the cat share one symmetric int8 scale, so the stored cache is 8-bit: the new
++# K/V are computed at 16 bits and rounded to 8 once, when they enter the cache. Attention
++# reads the 8-bit cache; everything else stays at the recipe's precision.
++#
++# int8_cache_io then takes the quantize op off each cache input and the dequantize op off each
++# cache output, so the delegate's cache inputs and outputs are int8 tensors (preprocess.py
++# prepends a quantize only to fp32 inputs and appends a dequantize only to fp32 outputs). A
++# runner then holds the cache as int8 (mtk_llama_executor_runner --cache_type=int8) and copies
++# each output into the next call's input unchanged, which is right because an input and the
++# output it becomes share one scale. The scales are written next to the chunk
++# (kv-quant-<chunk>.json) for a runner that hands the cache to another engine.
++
++import json
++import os
++
++import torch
++from torch.fx import GraphModule, Node
++
++from torchao.quantization.pt2e.quantizer import (
++    QuantizationAnnotation,
++    QuantizationSpec,
++    SharedQuantizationSpec,
++)
++from torchao.quantization.pt2e.quantizer.quantizer import Q_ANNOTATION_KEY
++from torchao.quantization.pt2e import MinMaxObserver
++
++from executorch.backends.mediatek import NeuropilotQuantizer, Precision
++from executorch.backends.mediatek.quantizer.qconfig import get_quant_config
++
++_CAT = (torch.ops.aten.cat.default,)
++# Ops between a cache input and its cat that change nothing: the chunk's and the layer's
++# same-device .to() (modeling_common.py: cache[idx].to(self.device_list[idx])), an alias.
++_PASSTHROUGH = ("to", "_to_copy", "alias", "clone")
++
++
++def kv_bits() -> int | None:
++    value = os.environ.get("MTK_KV_BITS", "").strip()
++    if not value:
++        return None
++    if value != "8":
++        raise ValueError(f"MTK_KV_BITS={value!r}: only 8 is supported")
++    return 8
++
++
++def _name(node: Node) -> str:
++    """An op's name without its namespace or overload: aten.to.dtype_layout -> "to"."""
++    return getattr(node.target, "__name__", str(node.target)).split(".")[0]
++
++
++def kv_spec() -> QuantizationSpec:
++    """Symmetric per-tensor int8, MinMax, the shape MediaTek's own qspecs take
++    (backends/mediatek/quantizer/qconfig.py, _get_activation_qspec): zero point 0, so a runner's
++    zero-filled cache reads as zeros."""
++    return QuantizationSpec(
++        dtype=torch.int8,
++        quant_min=-128,
++        quant_max=127,
++        qscheme=torch.per_tensor_symmetric,
++        observer_or_fake_quant_ctr=MinMaxObserver.with_args(eps=1e-6),
++    )
++
++
++def _cache_source(node: Node) -> Node | None:
++    """The graph input ``node`` is, through ops that only pass it on."""
++    while node.op == "call_function" and _name(node) in _PASSTHROUGH and len(node.all_input_nodes) == 1:
++        node = node.all_input_nodes[0]
++    return node if node.op == "placeholder" else None
++
++
++def kv_cats(graph) -> list[tuple[Node, Node, Node]]:
++    """(cat, the cache input, the new keys or values) for every cat of a cache along dim 2."""
++    found = []
++    for node in graph.nodes:
++        if node.op != "call_function" or node.target not in _CAT:
++            continue
++        tensors = node.args[0]
++        if len(tensors) != 2:
++            continue
++        past, new = tensors
++        source = _cache_source(past)
++        val = past.meta.get("val")
++        if source is None or val is None or val.dim() != 4:
++            continue
++        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
++        if dim not in (2, -2):
++            continue
++        found.append((node, past, new))
++    return found
++
++
++class KVQuantizer(NeuropilotQuantizer):
++    """NeuropilotQuantizer with the cache kept in 8 bits (see the module comment)."""
++
++    def annotate(self, model: GraphModule) -> GraphModule:
++        super().annotate(model)
++        cats = kv_cats(model.graph)
++        if not cats:
++            raise RuntimeError("MTK_KV_BITS=8 but this graph has no cat of a cache input along dim 2")
++        for cat, past, new in cats:
++            source = _cache_source(past)
++            # The cache input is the root of the group; the cat's two input edges and its output
++            # share its observer, which therefore sees the old cache, the new rows and the result.
++            source.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(output_qspec=kv_spec(), _annotated=True)
++            shared = SharedQuantizationSpec(source)
++            cat.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
++                input_qspec_map={past: shared, new: shared}, output_qspec=shared, _annotated=True
++            )
++        if os.environ.get("MTK_KV_MATMUL_BITS", "").strip() == "16":
++            # Fallback for a compiler that will not multiply 16-bit activations by an 8-bit
++            # cache: attention reads a 16-bit copy, and only the stored cache stays 8-bit.
++            act16 = get_quant_config(self._precision, self._is_per_channel, self._is_qat).activation
++            for cat, _, _ in cats:
++                for matmul, operand in _matmuls_reading(cat):
++                    annotation = matmul.meta.get(Q_ANNOTATION_KEY) or QuantizationAnnotation()
++                    annotation.input_qspec_map[operand] = act16
++                    annotation._annotated = True
++                    matmul.meta[Q_ANNOTATION_KEY] = annotation
++        print(f"KV cache: {len(cats)} caches at 8 bits")
++        return model
++
++
++# Ops between the cache cat and attention's matmuls that only move or repeat it
++# (modeling_common.py repeat_kv, the transpose for Q @ K^T).
++_LAYOUT = ("repeat", "expand", "reshape", "view", "_unsafe_view", "transpose", "permute", "unsqueeze", "clone",
++           "contiguous", "to", "_to_copy", "alias")
++_MATMUL = ("matmul", "bmm")
++
++
++def _matmuls_reading(cat: Node) -> list[tuple[Node, Node]]:
++    """(matmul, the operand node it reads the cache through) for each matmul fed by ``cat``."""
++    found, stack = [], [cat]
++    while stack:
++        node = stack.pop()
++        for user in node.users:
++            if _name(user) in _MATMUL:
++                found.append((user, node))
++            elif _name(user) in _LAYOUT:
++                stack.append(user)
++    return found
++
++
++def quantizer(precision: str) -> NeuropilotQuantizer:
++    q = KVQuantizer() if kv_bits() else NeuropilotQuantizer()
++    q.setup_precision(getattr(Precision, precision))
++    return q
++
++
++def _is(node: Node, name: str) -> bool:
++    return node.op == "call_function" and _name(node) == name
++
++
++def _qparams(gm: GraphModule, q: Node) -> tuple[float, int, torch.dtype]:
++    scale, zero_point, _, _, dtype = q.args[1:6]
++
++    def value(arg):
++        if isinstance(arg, Node) and arg.op == "get_attr":
++            arg = getattr(gm, arg.target)
++        return arg.item() if isinstance(arg, torch.Tensor) else arg
++
++    return float(value(scale)), int(value(zero_point)), dtype
++
++
++def _cache_source_converted(node: Node) -> Node | None:
++    """The graph input a converted graph's ``node`` reads, through quantize, dequantize and
++    pass-through ops."""
++    while node.op == "call_function" and (
++        _name(node) in _PASSTHROUGH or _is(node, "quantize_per_tensor") or _is(node, "dequantize_per_tensor")
++    ):
++        node = node.args[0]
++    return node if node.op == "placeholder" else None
++
++
++def int8_cache_io(gm: GraphModule) -> tuple[GraphModule, dict]:
++    """Make every cache input and output an int8 tensor; return the graph and their scales.
++
++    In: ``placeholder -> quantize -> dequantize`` becomes ``placeholder(int8) -> dequantize``.
++    Out: ``quantize -> dequantize -> slice -> output`` gains ``quantize -> slice -> output``.
++    """
++    if not kv_bits():
++        return gm, {}
++    graph = gm.graph
++    placeholders = [n for n in graph.nodes if n.op == "placeholder"]
++
++    # Inputs: at A16 every other input (embeddings, masks, RoPE tables, LFM2's conv states)
++    # quantizes to int16, so a graph input whose one user quantizes it to int8 is a cache.
++    inputs = {}
++    for source in placeholders:
++        # torch.export's .module() also hands each input to a metadata assert (which checks
++        # it is float32) and to the guard function; neither is part of what the delegate runs.
++        quantizes = [u for u in source.users if _is(u, "quantize_per_tensor")]
++        if len(quantizes) != 1:
++            continue
++        q = quantizes[0]
++        scale, zero_point, dtype = _qparams(gm, q)
++        if dtype != torch.int8:
++            continue
++        for user in list(source.users):
++            if _is(user, "_assert_tensor_metadata"):
++                graph.erase_node(user)
++        q.replace_all_uses_with(source)
++        graph.erase_node(q)
++        inputs[source.name] = {"index": placeholders.index(source), "scale": scale, "zero_point": zero_point}
++    if not inputs:
++        raise RuntimeError("MTK_KV_BITS=8 but no graph input is quantized to int8")
++
++    # Outputs: the slice of a cache cat's dequantized int8 result.
++    output = next(n for n in graph.nodes if n.op == "output")
++    flat, _ = torch.utils._pytree.tree_flatten(output.args[0])
++    outputs = {}
++    replace = {}
++    for position, value in enumerate(flat):
++        if not isinstance(value, Node):
++            continue
++        # The layer's slice, then the chunk's same-device .to() (modeling_common.py).
++        while value.op == "call_function" and _name(value) in _PASSTHROUGH:
++            value = value.args[0]
++        if not _is(value, "slice"):
++            continue
++        dq = value.args[0]
++        if not _is(dq, "dequantize_per_tensor"):
++            continue
++        q = dq.args[0]
++        if not _is(q, "quantize_per_tensor") or _qparams(gm, q)[2] != torch.int8:
++            continue
++        cat = q.args[0]
++        source = _cache_source_converted(cat.args[0][0]) if cat.target in _CAT else None
++        if source is None or source.name not in inputs:
++            raise RuntimeError(f"int8 output {position} does not trace back to a cache input")
++        scale, zero_point, _ = _qparams(gm, q)
++        with graph.inserting_after(value):
++            int8_slice = graph.call_function(value.target, (q, *value.args[1:]), dict(value.kwargs))
++        replace[flat[position]] = int8_slice
++        outputs[str(position)] = {"index": position, "scale": scale, "zero_point": zero_point, "input": source.name}
++    output.args = (torch.utils._pytree.tree_map(lambda n: replace.get(n, n), output.args[0]),)
++
++    if len(outputs) != len(inputs):
++        raise RuntimeError(f"{len(inputs)} int8 cache inputs but {len(outputs)} int8 cache outputs")
++    for out in outputs.values():
++        source = inputs[out["input"]]
++        if (out["scale"], out["zero_point"]) != (source["scale"], source["zero_point"]):
++            raise RuntimeError(f"cache output {out['index']} and its input {out['input']} have different scales")
++    graph.eliminate_dead_code()
++    graph.lint()
++    gm.recompile()
++    return gm, {"inputs": sorted(inputs.values(), key=lambda v: v["index"]), "outputs": sorted(outputs.values(), key=lambda v: v["index"])}
++
++
++def example_inputs(inputs: tuple, io: dict) -> tuple:
++    """The export's example inputs with every int8 cache input as an int8 tensor."""
++    if not io:
++        return inputs
++    int8 = {entry["index"] for entry in io["inputs"]}
++    return tuple(
++        torch.zeros(x.shape, dtype=torch.int8) if i in int8 else x for i, x in enumerate(inputs)
++    )
++
++
++def write(dest_path: str, chunk_idx: int, io: dict) -> None:
++    """kv-quant-<chunk>.json beside the chunk: each int8 cache input and output, its position in
++    the method's inputs or outputs, and its scale (zero point 0)."""
++    if not io:
++        return
++    path = os.path.join(os.path.dirname(dest_path), f"kv-quant-{chunk_idx}.json")
++    with open(path, "w") as f:
++        json.dump({"chunk": chunk_idx, "dtype": "int8", **io}, f, indent=1)
+diff --git a/examples/mediatek/model_export_scripts/gemma.py b/examples/mediatek/model_export_scripts/gemma.py
+index 95548dd..7f7d1d1 100644
+--- a/examples/mediatek/model_export_scripts/gemma.py
++++ b/examples/mediatek/model_export_scripts/gemma.py
+@@ -15,6 +15,7 @@ import warnings
+ 
+ import torch
+ 
++from aot_utils.llm_utils import kv8  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -445,8 +446,8 @@ def export_to_et_ir(
+     pre_autograd_aten_dialect = torch.export.export(
+         model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+     ).module()  # NOTE: Will be replaced with export
+-    quantizer = NeuropilotQuantizer()
+-    quantizer.setup_precision(getattr(Precision, precision))
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
+     prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+     # at this point quant min max are inf
+     if cal_dataset is not None:
+@@ -454,6 +455,8 @@ def export_to_et_ir(
+     else:
+         prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
++    # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
++    converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+@@ -465,6 +468,7 @@ def export_to_et_ir(
+     for shape, ntok_and_cache in export_shapes.items():
+         model_fname = f"{exp_name}_{shape}_{chunk_idx}"
+         example_inputs = model.get_example_inputs(*ntok_and_cache)
++        example_inputs = kv8.example_inputs(example_inputs, kv_io)
+         print(f"Getting ATen Dialect Graph for {exp_name} {shape} chunk {chunk_idx}")
+         aten_dialect: exir.ExportedProgram = torch.export.export(
+             converted_graph, example_inputs, strict=True
+@@ -513,6 +517,7 @@ def export_to_et_ir(
+     os.makedirs(dest_path.rsplit("/", 1)[0], exist_ok=True)
+     with open(dest_path, "wb") as file:
+         file.write(executorch_program.buffer)
++    kv8.write(dest_path, chunk_idx, kv_io)
+ 
+ 
+ def main():
+diff --git a/examples/mediatek/model_export_scripts/lfm2.py b/examples/mediatek/model_export_scripts/lfm2.py
+index 1ad293c..8068a95 100644
+--- a/examples/mediatek/model_export_scripts/lfm2.py
++++ b/examples/mediatek/model_export_scripts/lfm2.py
+@@ -17,6 +17,7 @@ import warnings
+ 
+ import torch
+ 
++from aot_utils.llm_utils import kv8  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -311,8 +312,8 @@ def prepare_chunk(model, precision, max_num_token, max_cache_size):
+     pre_autograd_aten_dialect = torch.export.export(
+         model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+     ).module()
+-    quantizer = NeuropilotQuantizer()
+-    quantizer.setup_precision(getattr(Precision, precision))
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
+     return prepare_pt2e(pre_autograd_aten_dialect, quantizer), example_inputs
+ 
+ 
+@@ -327,6 +328,8 @@ def lower_chunk(
+ ):
+     print(f"Exporting Chunk {chunk_idx} to PTE")
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
++    # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
++    converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+@@ -337,6 +340,7 @@ def lower_chunk(
+     for shape, ntok_and_cache in export_shapes.items():
+         model_fname = f"{exp_name}_{shape}_{chunk_idx}"
+         example_inputs = model.get_example_inputs(*ntok_and_cache)
++        example_inputs = kv8.example_inputs(example_inputs, kv_io)
+         print(f"Getting ATen Dialect Graph for {exp_name} {shape} chunk {chunk_idx}")
+         aten_dialect: exir.ExportedProgram = torch.export.export(
+             converted_graph, example_inputs, strict=True
+@@ -385,6 +389,7 @@ def lower_chunk(
+     os.makedirs(dest_path.rsplit("/", 1)[0], exist_ok=True)
+     with open(dest_path, "wb") as file:
+         file.write(executorch_program.buffer)
++    kv8.write(dest_path, chunk_idx, kv_io)
+ 
+ 
+ def main():
+diff --git a/examples/mediatek/model_export_scripts/llama.py b/examples/mediatek/model_export_scripts/llama.py
+index 01f33e1..5673553 100644
+--- a/examples/mediatek/model_export_scripts/llama.py
++++ b/examples/mediatek/model_export_scripts/llama.py
+@@ -15,6 +15,7 @@ import warnings
+ 
+ import torch
+ 
++from aot_utils.llm_utils import kv8  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -374,8 +375,8 @@ def export_to_et_ir(
+     pre_autograd_aten_dialect = torch.export.export(
+         model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+     ).module()  # NOTE: Will be replaced with export
+-    quantizer = NeuropilotQuantizer()
+-    quantizer.setup_precision(getattr(Precision, precision))
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
+     prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+     # at this point quant min max are inf
+     if cal_dataset is not None:
+@@ -383,6 +384,8 @@ def export_to_et_ir(
+     else:
+         prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
++    # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
++    converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+@@ -394,6 +397,7 @@ def export_to_et_ir(
+     for shape, ntok_and_cache in export_shapes.items():
+         model_fname = f"{exp_name}_{shape}_{chunk_idx}"
+         example_inputs = model.get_example_inputs(*ntok_and_cache)
++        example_inputs = kv8.example_inputs(example_inputs, kv_io)
+         print(f"Getting ATen Dialect Graph for {exp_name} {shape} chunk {chunk_idx}")
+         aten_dialect: exir.ExportedProgram = torch.export.export(
+             converted_graph, example_inputs, strict=True
+@@ -442,6 +446,7 @@ def export_to_et_ir(
+     os.makedirs(dest_path.rsplit("/", 1)[0], exist_ok=True)
+     with open(dest_path, "wb") as file:
+         file.write(executorch_program.buffer)
++    kv8.write(dest_path, chunk_idx, kv_io)
+ 
+ 
+ def main():
+diff --git a/examples/mediatek/model_export_scripts/qwen.py b/examples/mediatek/model_export_scripts/qwen.py
+index 96340ba..15ff2ed 100644
+--- a/examples/mediatek/model_export_scripts/qwen.py
++++ b/examples/mediatek/model_export_scripts/qwen.py
+@@ -15,6 +15,7 @@ import warnings
+ 
+ import torch
+ 
++from aot_utils.llm_utils import kv8  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -375,8 +376,8 @@ def export_to_et_ir(
+     pre_autograd_aten_dialect = torch.export.export(
+         model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+     ).module()  # NOTE: Will be replaced with export
+-    quantizer = NeuropilotQuantizer()
+-    quantizer.setup_precision(getattr(Precision, precision))
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
+     prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+     # at this point quant min max are inf
+     if cal_dataset is not None:
+@@ -384,6 +385,8 @@ def export_to_et_ir(
+     else:
+         prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
++    # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
++    converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+@@ -395,6 +398,7 @@ def export_to_et_ir(
+     for shape, ntok_and_cache in export_shapes.items():
+         model_fname = f"{exp_name}_{shape}_{chunk_idx}"
+         example_inputs = model.get_example_inputs(*ntok_and_cache)
++        example_inputs = kv8.example_inputs(example_inputs, kv_io)
+         print(f"Getting ATen Dialect Graph for {exp_name} {shape} chunk {chunk_idx}")
+         aten_dialect: exir.ExportedProgram = torch.export.export(
+             converted_graph, example_inputs, strict=True
+@@ -443,6 +447,7 @@ def export_to_et_ir(
+     os.makedirs(dest_path.rsplit("/", 1)[0], exist_ok=True)
+     with open(dest_path, "wb") as file:
+         file.write(executorch_program.buffer)
++    kv8.write(dest_path, chunk_idx, kv_io)
+ 
+ 
+ def main():

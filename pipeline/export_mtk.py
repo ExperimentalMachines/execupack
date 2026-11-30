@@ -122,6 +122,13 @@ STREAMING_SCRIPTS = frozenset({"lfm2.py"})
 # The script imports the padding inputs from the model file that defines the new layout.
 PER_LAYER_STATE_MARKER = "from models.llm_models.modeling_lfm2 import conv_inputs"
 PER_LAYER_STATE_SCRIPTS = frozenset({"lfm2.py"})
+# third_party/executorch/patches/mediatek-kv8.patch: with MTK_KV_BITS=8 every script builds its
+# quantizer through aot_utils/llm_utils/kv8.py, which keeps each attention layer's cache in 8 bits
+# (one int8 scale shared by the cache input, the new keys or values and their cat, as Qualcomm's
+# 16a4w recipes do with annotate_kv_8bit) and makes the cache inputs and outputs int8 tensors, so a
+# runner holds the cache in a quarter of the memory. Each chunk's scales land in kv-quant-<i>.json.
+KV8_MARKER = "quantizer = kv8.quantizer(precision)"
+KV8_SCRIPTS = ("qwen.py", "llama.py", "gemma.py", "lfm2.py")
 
 
 def state_layout(script: str) -> str:
@@ -469,6 +476,63 @@ def tool_versions(tool_python: str) -> dict:
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+def kv_bits() -> int | None:
+    """MTK_KV_BITS: 8 for an int8 KV cache (mediatek-kv8.patch), empty for the recipe's own."""
+    value = (os.environ.get("MTK_KV_BITS") or "").strip()
+    if not value:
+        return None
+    if value != "8":
+        raise ExportError(f"MTK_KV_BITS={value!r}: only 8 is supported")
+    return 8
+
+
+def weights_label(precision: str, kv: int | None, gptq: bool) -> str:
+    """What the chunk file names say about the recipe: A16W4, A16W4KV8, A16W4KV8-GPTQ."""
+    return f"{precision}{f'KV{kv}' if kv else ''}{'-GPTQ' if gptq else ''}"
+
+
+def read_kv_quant(pte_dir: Path, chunks: int) -> list[dict]:
+    """Every chunk's int8 cache inputs and outputs and their scales (kv8.write), in chunk order."""
+    found = []
+    for i in range(chunks):
+        path = pte_dir / f"kv-quant-{i}.json"
+        if not path.is_file():
+            raise ExportError(f"MTK_KV_BITS=8 but the export wrote no {path.name} in {pte_dir}")
+        entry = json.loads(path.read_text(encoding="utf-8"))
+        if not entry.get("inputs") or len(entry["inputs"]) != len(entry.get("outputs") or []):
+            raise ExportError(
+                f"{path.name} has {len(entry.get('inputs') or [])} cache inputs and "
+                f"{len(entry.get('outputs') or [])} cache outputs"
+            )
+        found.append({"chunk": i, "inputs": entry["inputs"], "outputs": entry["outputs"]})
+    return found
+
+
+def apply_gptq(
+    tool_python: str, codes_dir: Path, weight_dir: Path, model_type: str, revision: str, work_dir: Path
+) -> dict:
+    """Put the solved weights (pipeline/mtk_gptq.py, MTK_WEIGHTS_FROM) in place of the downloaded
+    ones, in MediaTek's tool environment where torch is. Refuses codes solved from another
+    revision: they would be another model's weights."""
+    meta_file = codes_dir / "mtk-gptq.json"
+    if not meta_file.is_file():
+        raise ExportError(f"MTK_WEIGHTS_FROM={codes_dir} holds no mtk-gptq.json")
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    if meta.get("revision") != revision:
+        raise ExportError(
+            f"the codes in {codes_dir} were solved from revision {meta.get('revision')}, this export is {revision}"
+        )
+    report = work_dir / "gptq-applied.json"
+    env = tool_env(tool_python, dict(os.environ))
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
+    subprocess.run(
+        [tool_python, "-m", "pipeline.mtk_gptq", "apply", "--codes", str(codes_dir), "--weights", str(weight_dir),
+         "--model-type", model_type, "--report", str(report)],
+        check=True, cwd=REPO_ROOT, env=env,
+    )  # fmt: skip
+    return json.loads(report.read_text(encoding="utf-8"))
+
+
 def run(
     model_id: str,
     revision: str,
@@ -489,6 +553,9 @@ def run(
     if precision not in PRECISIONS:
         raise ExportError(f"unknown NeuroPilot precision {precision!r}, expected one of {sorted(PRECISIONS)}")
     recipe = dataclasses.replace(recipe, precision=precision)
+    kv = kv_bits()
+    weights_from = os.environ.get("MTK_WEIGHTS_FROM") or None
+    label = weights_label(precision, kv, bool(weights_from))
     # The prompt graph's batch sets the size of its attention scores, which grow with the
     # window (heads x batch x window per layer), so a smaller batch is a memory lever with a
     # prefill cost; overridable to measure both.
@@ -527,6 +594,8 @@ def run(
         for relative, marker in GEMMA3_MARKERS.items():
             if marker not in (examples_dir / relative).read_text(encoding="utf-8"):
                 raise ExportError(f"{examples_dir / relative} lacks the patch third_party/executorch/{GEMMA_PATCH}")
+    if kv and KV8_MARKER not in script_text:
+        raise ExportError(f"{script} lacks third_party/executorch/patches/mediatek-kv8.patch")
     if plan.script in ROPE_CONFIGS:
         config_file = examples_dir / "models" / "llm_models" / ROPE_CONFIGS[plan.script]
         if ROPE_MARKER not in config_file.read_text(encoding="utf-8"):
@@ -534,9 +603,7 @@ def run(
 
     output_repo = naming.output_repo(model_id, cfg.hub_org, cfg.repo_suffix)
     folder = naming.mtk_folder(soc)
-    chunk_names = [
-        naming.mtk_chunk_file(model_id, recipe.precision, window, i, plan.num_chunks) for i in range(plan.num_chunks)
-    ]
+    chunk_names = [naming.mtk_chunk_file(model_id, label, window, i, plan.num_chunks) for i in range(plan.num_chunks)]
     embedding_name = naming.mtk_embedding_file(model_id)
     for name in chunk_names:
         problems = naming.check_app_rules(output_repo, f"{folder}/{name}", BACKEND)
@@ -597,6 +664,12 @@ def run(
 
     started = time.time()
     hub.download(source, weight_dir)
+    weights = None
+    if weights_from:
+        weights = apply_gptq(
+            tool_python, Path(weights_from).resolve(), weight_dir,
+            families.text_config(source.config).get("model_type") or "", source.sha, work_dir,
+        )  # fmt: skip
     tokenizer, licenses = copy_side_files(source, weight_dir, out_dir)
     # The MediaTek script reads the weights' own config.json: give it the keys it expects
     # (hub.normalize_config: the first LFM2 checkpoints spell them the older way).
@@ -647,6 +720,7 @@ def run(
     missing = [p.name for p in built if not p.is_file()]
     if missing:
         raise ExportError(f"the export wrote no {missing} in {run_dir / 'pte' / exp}")
+    kv_quant = read_kv_quant(run_dir / "pte" / exp, plan.num_chunks) if kv else None
     chunks = []
     for path, name in zip(built, chunk_names, strict=True):
         shutil.move(str(path), backend_dir / name)
@@ -661,6 +735,10 @@ def run(
     check = structural_check(tool_python, chunks, exp, recipe)
     runner = {
         **runner_settings(source.config, recipe, bos, eos),
+        # mtk_llama_executor_runner --cache_type; a runner that hands the cache to another engine
+        # dequantizes with kv_quant's scales (zero point 0). Inputs and outputs are indexed in each
+        # chunk's own method signature, and every output shares the scale of the input it becomes.
+        **({"cache_type": "int8", "kv_quant": kv_quant} if kv else {}),
         "state_layout": state_layout(plan.script),
         "tokenizer_path": tokenizer,
         "token_embedding_path": embedding_name,
@@ -677,6 +755,19 @@ def run(
         {"path": f"{folder}/{p.name}", "bytes": p.stat().st_size, "sha256": sha256(p)} for p in [*chunks, embedding]
     ]
     report = {
+        **({"weights": weights} if weights else {}),
+        **(
+            {
+                "kv_cache": {
+                    "bits": kv,
+                    "dtype": "int8",
+                    "scheme": "per-tensor symmetric, one scale per layer's K or V",
+                    "io": "int8 cache inputs and outputs",
+                }
+            }
+            if kv
+            else {}
+        ),
         "backend": BACKEND,
         "target": soc.lower(),
         "target_name": SOC_NAMES[soc],
@@ -701,11 +792,16 @@ def run(
                     "preformatter": plan.preformatter,
                 }
             ),
-            "label": f"NeuroPilot {recipe.precision}, {plan.num_chunks} chunks",
+            "label": f"NeuroPilot {label}, {plan.num_chunks} chunks",
+            "kv_bits": kv,
+            "weights": "gptq" if weights else "round-to-nearest",
             "description": (
                 f"ExecuTorch {tools['executorch']} MediaTek LLM export (`examples/mediatek`, "
                 f"`{plan.script}`): {recipe.precision} (16-bit activations, "
-                f"{recipe.precision.rsplit('W', 1)[-1]}-bit weights) calibrated on "
+                f"{recipe.precision.rsplit('W', 1)[-1]}-bit weights"
+                + (", their 4-bit values solved with GPTQ on NeuroPilot's per-row grid" if weights else "")
+                + (", an 8-bit KV cache held as int8 by the runner" if kv else "")
+                + ") calibrated on "
                 + (
                     f"{mtk_corpus.describe(corpus)}, "
                     if corpus

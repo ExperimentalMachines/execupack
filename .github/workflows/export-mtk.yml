@@ -1,5 +1,9 @@
 name: Export MediaTek
-run-name: "MediaTek: ${{ inputs.model_id }}@${{ inputs.revision }}${{ inputs.precision && format(' {0}', inputs.precision) || '' }}${{ inputs.contexts && format(' ctx {0}', inputs.contexts) || '' }}${{ inputs.prompt_tokens && format(' {0}t', inputs.prompt_tokens) || '' }}"
+run-name: "MediaTek: ${{ inputs.model_id }}@${{ inputs.revision }}${{ inputs.socs && format(' {0}', inputs.socs) || '' }}${{ inputs.precision && format(' {0}', inputs.precision) || '' }}${{ inputs.kv_bits && format(' kv{0}', inputs.kv_bits) || '' }}${{ inputs.gptq && ' gptq' || '' }}${{ inputs.contexts && format(' ctx {0}', inputs.contexts) || '' }}"
+
+# Branch mtk-w4a16kv8: the MediaTek export on Blacksmith runners (main sends it to Modal), with
+# GPTQ weights solved once per model on MediaTek's 4-bit grid (pipeline/mtk_gptq.py) and an
+# 8-bit KV cache held as int8 by the runner (third_party/executorch/patches/mediatek-kv8.patch).
 
 on:
   workflow_dispatch:
@@ -21,7 +25,7 @@ on:
         default: ""
         type: string
       max_chunks:
-        description: "Maximum chunks to divide the model into (LFM2.5 at 16k built with at most one attention layer per chunk, 8 for the 1.2B and 10 for the 2.6B); empty for mtk.max_chunks in config/pipeline.yaml"
+        description: "Maximum chunks to divide the model into; empty for mtk.max_chunks in config/pipeline.yaml"
         default: ""
         type: string
       precision:
@@ -32,6 +36,18 @@ on:
         description: Tokens per prompt-graph call; empty for mtk.prompt_tokens in config/pipeline.yaml
         default: ""
         type: string
+      kv_bits:
+        description: "8 for an int8 KV cache (mediatek-kv8.patch), empty for the precision's own"
+        default: "8"
+        type: string
+      kv_matmul_bits:
+        description: "16 to give attention a 16-bit copy of the 8-bit cache (a fallback for a compiler that refuses 16x8 matmuls); empty to read the cache as it is"
+        default: ""
+        type: string
+      gptq:
+        description: Solve the 4-bit weights with GPTQ on NeuroPilot's grid (one solve per model, reused by every window)
+        default: true
+        type: boolean
       publish_hf:
         description: Publish to the Hugging Face org in config/pipeline.yaml
         default: true
@@ -45,20 +61,19 @@ permissions:
   contents: write # GitHub releases
 
 concurrency:
-  group: export-mtk-${{ inputs.model_id }}-${{ inputs.precision }}-${{ inputs.prompt_tokens }}
+  group: export-mtk-${{ inputs.model_id }}-${{ inputs.socs }}-${{ inputs.precision }}-${{ inputs.kv_bits }}-${{ inputs.prompt_tokens }}
   cancel-in-progress: false
 
 jobs:
   targets:
     # Hub metadata only, no model download: it reads a config.json and does arithmetic.
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404-arm
     env:
-      # The matrix now reads the model's config to size each window's runner, and some of
-      # the watched repos are private, so this job needs the token the export job has.
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     outputs:
       socs: ${{ steps.socs.outputs.socs }}
       entries: ${{ steps.contexts.outputs.entries }}
+      solve_runner: ${{ steps.solve.outputs.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-light
@@ -76,79 +91,144 @@ jobs:
           MODEL_ID: ${{ inputs.model_id }}
           REVISION: ${{ inputs.revision }}
           PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
-        # One entry per window, each carrying the Modal Sandbox that can build it: memory from
-        # pipeline.export_mtk.calibration_bytes (the same estimate the export gates on),
-        # cores and minutes from export_mtk.MODAL_SHAPES, and the chunk count for a hybrid at
-        # 16k and up.
+        # One entry per window, each with the smallest Blacksmith tier that can build it
+        # (export_mtk.pick_runner, the same estimates the export gates on).
         run: |
           entries=$(python3 -m pipeline mtk-matrix "$MODEL_ID" --revision "$REVISION" --contexts "$CONTEXTS" \
             ${PROMPT_TOKENS:+--prompt-tokens "$PROMPT_TOKENS"})
           echo "$entries"
           echo "entries=$entries" >>"$GITHUB_OUTPUT"
+      - id: solve
+        env:
+          MODEL_ID: ${{ inputs.model_id }}
+          REVISION: ${{ inputs.revision }}
+        # The solve holds the fp32 model and one layer's Hessians: about 12 bytes a parameter
+        # (SOLVE_BYTES_PER_PARAM, measured on the XNNPACK solves), on ARM, which has the torch
+        # wheels and costs less. 32, 64 and 128 GB tiers.
+        run: |
+          runner=$(python3 -m pipeline mtk-solve-runner "$MODEL_ID" --revision "$REVISION")
+          echo "solve runner: $runner"
+          echo "runner=$runner" >>"$GITHUB_OUTPUT"
+
+  solve:
+    # One solve per model: the codes are per linear, and the window changes only the cache and
+    # the masks, not the weights.
+    needs: targets
+    if: ${{ inputs.gptq && needs.targets.outputs.entries != '[]' }}
+    runs-on: ${{ needs.targets.outputs.solve_runner }}
+    timeout-minutes: 350
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      MODEL_ID: ${{ inputs.model_id }}
+      REVISION: ${{ inputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-export
+        with:
+          swap-gib: "16"
+          requirements: requirements/export-xnnpack.txt
+      - name: Solve the 4-bit weights on NeuroPilot's grid
+        run: |
+          python -m pipeline mtk-solve "$MODEL_ID" --revision "$REVISION" \
+            --out "$WORK_DIR/mtk-codes" --work "$WORK_DIR/solve-work"
+          ls -la "$WORK_DIR/mtk-codes"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mtk-gptq-${{ github.run_id }}
+          path: ${{ env.WORK_DIR }}/mtk-codes
+          retention-days: 14
+          if-no-files-found: error
 
   export:
-    needs: targets
-    # An empty matrix is an error to GitHub, so a model no runner can carry stops at targets.
-    if: ${{ needs.targets.outputs.entries != '[]' }}
+    needs: [targets, solve]
+    # An empty matrix is an error to GitHub, so a model no runner can carry stops at targets;
+    # a skipped solve (gptq off) is fine, a failed one is not.
+    if: ${{ always() && needs.targets.result == 'success' && needs.targets.outputs.entries != '[]' && (needs.solve.result == 'success' || needs.solve.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
         soc: ${{ fromJSON(needs.targets.outputs.socs) }}
         entry: ${{ fromJSON(needs.targets.outputs.entries) }}
-    # The export runs on Modal, in a Sandbox the targets job sized to this window: memory
-    # from export_mtk.calibration_bytes plus modal.memory_margin, and cores and minutes from
-    # export_mtk.MODAL_SHAPES, because streaming calibration's time grows with the window.
-    # This job only sends it, waits, and publishes what comes back. Modal's hosts are x86,
-    # which mtk_converter 8.13.0 (a cp310 x86 build) and the SDK's libraries need (finding 14).
-    runs-on: ubuntu-latest
-    # GitHub-hosted jobs stop at 360 minutes: past the longest Sandbox (export_mtk.MODAL_SHAPES),
-    # so the Sandbox is what times out and says so.
+    # x86: mtk_converter 8.13.0 is a cp310 x86 build and the NeuroPilot SDK ships x86_64
+    # libraries (finding 14). Sized per window by the targets job.
+    runs-on: ${{ matrix.entry.runner }}
     timeout-minutes: 350
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
-      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
       MODEL_ID: ${{ inputs.model_id }}
       REVISION: ${{ inputs.revision }}
       SOC: ${{ matrix.soc }}
       CONTEXT: ${{ matrix.entry.context }}
-      MEMORY_MIB: ${{ matrix.entry.memory_mib }}
-      CORES: ${{ matrix.entry.cpu }}
-      SANDBOX_MINUTES: ${{ matrix.entry.timeout_minutes }}
-      # The input wins; otherwise the targets job's one-attention-layer-per-chunk count for a
-      # hybrid at 16k and up (finding 39), otherwise mtk.max_chunks.
       MTK_MAX_CHUNKS: ${{ inputs.max_chunks || matrix.entry.max_chunks }}
       MTK_PRECISION: ${{ inputs.precision }}
       MTK_PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
+      MTK_KV_BITS: ${{ inputs.kv_bits }}
+      MTK_KV_MATMUL_BITS: ${{ inputs.kv_matmul_bits }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: ./.github/actions/setup-modal
+      # The pipeline itself (fetch, reports, publishing) on the repo's usual Python.
+      - uses: ./.github/actions/setup-export
+        with:
+          swap-gib: "${{ matrix.entry.swap_gib }}"
+          requirements: requirements/export-mtk.txt
 
       - name: Name things
         run: |
           soc_lower=$(echo "$SOC" | tr '[:upper:]' '[:lower:]')
           echo "TARGET=$soc_lower" >>"$GITHUB_ENV"
           echo "ARTIFACT=mtk-${soc_lower}-${MODEL_ID//\//--}-${CONTEXT}" >>"$GITHUB_ENV"
+          grep -E '^MTK_PYTHON_VERSION=' config/versions.env >>"$GITHUB_ENV"
 
-      # scripts/mtk-setup.sh downloads the NeuroPilot SDK inside the Sandbox, checks it, installs
-      # its two wheels and deletes it, then fetches and patches ExecuTorch's examples/mediatek:
-      # nothing of the SDK is in the image, cached or brought back. Exit 4 means this window
-      # cannot be built (the export's own gate): recorded as a skip, so the other jobs of the
-      # matrix stand on their own.
-      - name: Export on Modal
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        id: mtk-python
+        with:
+          python-version: ${{ env.MTK_PYTHON_VERSION }}
+          update-environment: false
+
+      # MediaTek's tools in their own Python 3.10 virtualenv, then scripts/mtk-setup.sh: the
+      # NeuroPilot SDK downloaded from MediaTek, checked against its digest, its two wheels
+      # installed and the rest deleted (licensed by MediaTek Inc. under its own terms,
+      # THIRD_PARTY_NOTICES.md; nothing of it is cached, uploaded or published), and ExecuTorch's
+      # examples/mediatek with this repo's patches in series order.
+      - name: MediaTek tools and scripts
+        env:
+          BASE_PYTHON: ${{ steps.mtk-python.outputs.python-path }}
+        run: |
+          "$BASE_PYTHON" -m venv "$WORK_DIR/mtk-venv"
+          tool_python="$WORK_DIR/mtk-venv/bin/python"
+          "$tool_python" -m pip install --quiet --upgrade pip
+          "$tool_python" -m pip install --quiet "$(grep -E '^torch==' requirements/mtk-tools.txt)" \
+            --index-url https://download.pytorch.org/whl/cpu
+          WORK="$WORK_DIR" TOOL_PYTHON="$tool_python" bash scripts/mtk-setup.sh
+          echo "MTK_PYTHON=$tool_python" >>"$GITHUB_ENV"
+          echo "MTK_EXAMPLES=$WORK_DIR/executorch/examples/mediatek" >>"$GITHUB_ENV"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: ${{ inputs.gptq }}
+        with:
+          name: mtk-gptq-${{ github.run_id }}
+          path: ${{ env.WORK_DIR }}/mtk-codes
+
+      - name: Point the export at the solved codes
+        if: ${{ inputs.gptq }}
+        run: echo "MTK_WEIGHTS_FROM=$WORK_DIR/mtk-codes" >>"$GITHUB_ENV"
+
+      # Exit 4 means this runner cannot build this window: recorded as a skip, so the other
+      # jobs of the matrix stand on their own.
+      - name: Export
         run: |
           set +e
-          python -m pipeline modal-run --memory-mib "$MEMORY_MIB" --cpu "$CORES" --timeout-minutes "$SANDBOX_MINUTES" \
-            --requirements requirements/export-mtk.txt --mtk-tools requirements/mtk-tools.txt \
-            --get "$WORK_DIR/out" \
-            --script 'bash scripts/mtk-setup.sh && python -m pipeline export-mtk "$MODEL_ID" --soc "$SOC" --revision "$REVISION" --out "$OUT" --work "$WORK/export" --context "$CONTEXT" --tool-python /opt/mtk-venv/bin/python --examples "$WORK/executorch/examples/mediatek"'
+          python -m pipeline export-mtk "$MODEL_ID" --soc "$SOC" --revision "$REVISION" \
+            --out "$WORK_DIR/out" --work "$WORK_DIR/work" --context "$CONTEXT" \
+            --tool-python "$MTK_PYTHON" --examples "$MTK_EXAMPLES"
           rc=$?
           set -e
           if [ "$rc" -eq 4 ]; then
             echo "SKIPPED=1" >>"$GITHUB_ENV"
-            echo "::warning title=Window skipped::$MODEL_ID at $CONTEXT tokens on $SOC cannot be exported"
+            echo "::warning title=Window skipped::$MODEL_ID at $CONTEXT tokens on $SOC cannot be exported on this runner"
             exit 0
           fi
           exit "$rc"

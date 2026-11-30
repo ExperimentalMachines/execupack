@@ -1,0 +1,7 @@
+# The order scripts/mtk-setup.sh applies these in, on ExecuTorch's examples/mediatek at
+# EXECUTORCH_COMMIT. mediatek-kv8.patch edits lfm2.py, which mediatek-lfm2.patch creates.
+mediatek-calibration-as-arrays.patch
+mediatek-gemma.patch
+mediatek-lfm2.patch
+mediatek-rope-theta.patch
+mediatek-kv8.patch

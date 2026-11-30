@@ -164,22 +164,31 @@ export:
     # largest window a tier is given, so a calibration lands on cores that finish it inside the
     # job limit.
     #
-    # On Modal since 2026-10-07, like XNNPACK and Vulkan (see vulkan.runner_tiers): one tier at
-    # Modal's ceiling, and mtk-matrix sizes each window's Sandbox from calibration_bytes (memory,
-    # with export_mtk.MODAL_FLOOR_BYTES under it) and export_mtk.MODAL_SHAPES (cores and minutes,
-    # which is what grows with the window when calibration streams). x86 like every Modal host.
-    # Before: the Namespace profile (15.7 GiB, no swap, 4 vCPUs; finding 40), which carried no
-    # LFM2 window at all by this estimate.
+    # On main the MediaTek jobs run on Modal (one "modal" tier at its ceiling, Sandboxes sized by
+    # mtk-matrix from calibration_bytes and export_mtk.MODAL_SHAPES). This branch runs them on
+    # Blacksmith again, as before 2026-10-07; the Namespace profile in between (finding 40)
+    # carried no LFM2 window at all.
     runner_tiers:
-      - label: modal
-        ram_bytes: 360777252864
-        disk_bytes: 549755813888
-        swap_gib: 0
+      # Blacksmith x86 runners for MediaTek (branch mtk-w4a16kv8, 2026-12-01: the MT6989 sweep
+      # runs on Blacksmith credit), smallest first; export_mtk.pick_runner takes the first that
+      # carries a window. x86 because mtk_converter is a cp310 x86 wheel and mtk_neuron is
+      # tagged linux_x86_64. RAM and disk as measured on these tiers in September (findings
+      # 15-25); max_window holds a streaming (lfm2.py) calibration to cores that finish it.
+      - label: blacksmith-8vcpu-ubuntu-2404
+        ram_bytes: 32000000000
+        disk_bytes: 160000000000
+        swap_gib: 24
+        max_window: 4096
+      - label: blacksmith-16vcpu-ubuntu-2404
+        ram_bytes: 64000000000
+        disk_bytes: 750000000000
+        swap_gib: 64
+        max_window: 16384
+      - label: blacksmith-32vcpu-ubuntu-2404
+        ram_bytes: 128000000000
+        disk_bytes: 1500000000000
+        swap_gib: 96
 
-# Modal: where the exports run since 2026-10-07 (pipeline/remote.py). The GitHub jobs run on
-# GitHub-hosted ubuntu-latest, which caps a job at 360 minutes, and drive a Sandbox per window, sized to that window, with the repo's
-# pipeline inside an image built from the pinned requirements. Limits measured on the
-# workspace that day: 344064 MiB of memory and 64 physical cores per Sandbox, refused above.
 modal:
   app: execupack-exports
   # Volumes v2, so a Sandbox can commit its outputs with `sync` before it exits.

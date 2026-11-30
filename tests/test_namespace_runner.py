@@ -36,15 +36,25 @@ def windows(model_id, backend):
     return [w for w in WINDOWS if export_xnnpack.pick_runner(arch(model_id), w, (PROFILE_TIER,), backend)]
 
 
-def test_every_export_recipe_runs_on_modal():
-    for backend in ("xnnpack", "vulkan", "mtk"):
+# Branch mtk-w4a16kv8 runs the MediaTek export on Blacksmith again (export-mtk.yml), on credit
+# set aside for the MT6989 sweep; every other workflow stays as on main.
+BLACKSMITH_WORKFLOWS = {"export-mtk.yml"}
+
+
+def test_every_export_recipe_runs_on_modal_except_mediatek_on_this_branch():
+    for backend in ("xnnpack", "vulkan"):
         assert [t.label for t in getattr(CFG, backend).runner_tiers] == [settings.MODAL_TIER], backend
+    labels = [t.label for t in CFG.mtk.runner_tiers]
+    # x86: mtk_converter is a cp310 x86 wheel and mtk_neuron is tagged linux_x86_64.
+    assert labels and all(label.startswith("blacksmith-") and not label.endswith("-arm") for label in labels)
 
 
 def test_every_job_runs_on_a_github_hosted_runner_and_waits_on_modal():
     # Since 2026-10-07 the work runs on Modal and no job holds a Namespace runner: the profile
     # took six jobs at a time, so exports queued behind ones that were only waiting on Modal.
     for workflow in (settings.ROOT / ".github/workflows").glob("*.yml"):
+        if workflow.name in BLACKSMITH_WORKFLOWS:
+            continue
         text = workflow.read_text(encoding="utf-8")
         assert "blacksmith" not in text and PROFILE not in text, workflow.name
         for line in text.splitlines():

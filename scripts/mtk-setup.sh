@@ -16,8 +16,16 @@
 set -euo pipefail
 
 eval "$(grep -E '^(NEUROPILOT_SDK_[A-Z0-9_]+|MTK_[A-Z_]+_VERSION|EXECUTORCH_COMMIT)=' config/versions.env | sed 's/^/export /')"
-tool_python=/opt/mtk-venv/bin/python
+# The Modal image's virtualenv, or TOOL_PYTHON on a CI runner that made its own (export-mtk.yml).
+tool_python=${TOOL_PYTHON:-/opt/mtk-venv/bin/python}
 work=${WORK:?}
+if command -v uv >/dev/null 2>&1; then
+  pip_install() { uv pip install --quiet --no-cache --python "$tool_python" "$@"; }
+  pip_list() { uv pip list --python "$tool_python"; }
+else
+  pip_install() { "$tool_python" -m pip install --quiet --no-cache-dir "$@"; }
+  pip_list() { "$tool_python" -m pip list; }
+fi
 
 sdk="$work/neuropilot"
 mkdir -p "$sdk"
@@ -29,9 +37,9 @@ tar xzf "$sdk.tar.gz" -C "$sdk" --strip-components=1 --wildcards \
 neuron_whl=$(find "$sdk" -name "mtk_neuron-${MTK_NEURON_VERSION}-*.whl" | head -1)
 converter_whl=$(find "$sdk" -name "mtk_converter-${MTK_CONVERTER_VERSION}+public-cp310-*.whl" | head -1)
 test -n "$neuron_whl" && test -n "$converter_whl"
-uv pip install --quiet --no-cache --python "$tool_python" -r requirements/mtk-tools.txt "$neuron_whl" "$converter_whl"
+pip_install -r requirements/mtk-tools.txt "$neuron_whl" "$converter_whl"
 rm -rf "$sdk" "$sdk.tar.gz"
-uv pip list --python "$tool_python" | grep -iE '^(torch|torchao|executorch|transformers|mtk.converter|mtk.neuron) '
+pip_list | grep -iE '^(torch|torchao|executorch|transformers|mtk.converter|mtk.neuron) '
 
 src="$work/executorch"
 rm -rf "$src"
@@ -40,6 +48,7 @@ git -C "$src" remote add origin https://github.com/pytorch/executorch.git
 git -C "$src" sparse-checkout set examples/mediatek
 git -C "$src" fetch -q --depth 1 origin "$EXECUTORCH_COMMIT"
 git -C "$src" checkout -q FETCH_HEAD
-for patch in third_party/executorch/patches/mediatek-*.patch; do
-  git -C "$src" apply -v "$PWD/$patch"
+# In the order third_party/executorch/patches/series gives: one patch edits a file another creates.
+grep -vE '^[[:space:]]*(#|$)' third_party/executorch/patches/series | while read -r patch; do
+  git -C "$src" apply -v "$PWD/third_party/executorch/patches/$patch"
 done
