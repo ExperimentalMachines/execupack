@@ -44,6 +44,10 @@ on:
         description: "16 to give attention a 16-bit copy of the 8-bit cache (a fallback for a compiler that refuses 16x8 matmuls); empty to read the cache as it is"
         default: ""
         type: string
+      runner:
+        description: "Blacksmith x86 label for every window instead of the one mtk-matrix sizes (Gemma 3's measured peak, 61 GB at 2k, is above its estimate)"
+        default: ""
+        type: string
       gptq:
         description: Solve the 4-bit weights with GPTQ on NeuroPilot's grid (one solve per model, reused by every window)
         default: true
@@ -152,7 +156,7 @@ jobs:
         entry: ${{ fromJSON(needs.targets.outputs.entries) }}
     # x86: mtk_converter 8.13.0 is a cp310 x86 build and the NeuroPilot SDK ships x86_64
     # libraries (finding 14). Sized per window by the targets job.
-    runs-on: ${{ matrix.entry.runner }}
+    runs-on: ${{ inputs.runner || matrix.entry.runner }}
     timeout-minutes: 350
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}

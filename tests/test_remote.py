@@ -83,7 +83,7 @@ def test_the_workflow_sends_each_window_to_modal_with_its_own_memory(workflow):
 def test_the_mediatek_workflow_runs_each_window_on_the_blacksmith_tier_it_was_sized_for():
     # Branch mtk-w4a16kv8: on Blacksmith, not Modal (main's version sends a Sandbox per window).
     text = (settings.ROOT / ".github/workflows/export-mtk.yml").read_text(encoding="utf-8")
-    assert "runs-on: ${{ matrix.entry.runner }}" in text
+    assert "runs-on: ${{ inputs.runner || matrix.entry.runner }}" in text
     assert 'swap-gib: "${{ matrix.entry.swap_gib }}"' in text
     assert 'TOOL_PYTHON="$tool_python" bash scripts/mtk-setup.sh' in text
     # The GPTQ codes are solved once and every window's job reads them.

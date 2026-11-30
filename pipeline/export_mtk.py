@@ -333,8 +333,11 @@ def modal_shape(window: int) -> tuple[int, int] | None:
 
 def absolute_tool(tool_python: str) -> str:
     """The tool python as a path that holds from any working directory; a bare command name is
-    left to PATH."""
-    return str(Path(tool_python).resolve()) if os.sep in tool_python else tool_python
+    left to PATH. Made absolute without following links: a virtualenv's bin/python links to the
+    base interpreter, and Python finds the venv from the path it was started by, so the resolved
+    path runs without MediaTek's wheels ("mtk_converter is None", RunPod 2026-11-19 and the first
+    Blacksmith run of this branch)."""
+    return os.path.abspath(tool_python) if os.sep in tool_python else tool_python
 
 
 def absolute_inputs(

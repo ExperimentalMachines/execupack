@@ -755,3 +755,18 @@ def test_the_card_says_how_to_drive_an_int8_cache_and_only_then():
     assert "`--cache_type=int8`" in text and "cannot run these files" in text
     # config.json hands the runner block, scales included, to the app as it is.
     assert manifest.backend_config(kv8)["variants"][0]["runner"]["kv_quant"] == kv8["runner"]["kv_quant"]
+
+
+def test_the_tool_python_keeps_its_venv_path_rather_than_the_interpreter_it_links_to(tmp_path, monkeypatch):
+    # A virtualenv's bin/python is a symlink to the base interpreter, and Python finds the venv
+    # (pyvenv.cfg, site-packages) from the path it was started by. Resolving the link ran
+    # MediaTek's tools on the bare interpreter, without mtk_converter.
+    base = tmp_path / "base" / "python3.10"
+    base.parent.mkdir()
+    base.write_text("")
+    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.symlink_to(base)
+    monkeypatch.chdir(tmp_path)
+    assert export_mtk.absolute_tool("venv/bin/python") == str(venv_python)
+    assert export_mtk.absolute_tool(str(venv_python)) == str(venv_python)
