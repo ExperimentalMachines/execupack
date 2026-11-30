@@ -1,9 +1,9 @@
 diff --git a/examples/mediatek/aot_utils/llm_utils/kv8.py b/examples/mediatek/aot_utils/llm_utils/kv8.py
 new file mode 100644
-index 0000000..d07bf7c
+index 0000000..19d14e4
 --- /dev/null
 +++ b/examples/mediatek/aot_utils/llm_utils/kv8.py
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,555 @@
 +# execupack: an 8-bit KV cache for the MediaTek LLM exports, kept as int8 in the runner's memory.
 +#
 +# Enabled by MTK_KV_BITS=8 in the export's environment; without it every function here is a
@@ -393,6 +393,49 @@ index 0000000..d07bf7c
 +    return in_indices, out_indices, restore
 +
 +
++# Relative distance under which two int16 scales are made one (snap_scales).
++SNAP_RELATIVE = 1e-4
++
++
++def snap_scales(program) -> callable:
++    """Make int16 scales that differ by less than SNAP_RELATIVE exactly equal, in place; return a
++    function that undoes it.
++
++    mtk_converter drops a requantize between two such scales but keeps both types, and its compiler
++    then refuses the module ("use of value ... expects different type than prior uses", scales
++    0.000367999 and 0.00036799937). It happened at the rotary embedding of SmolLM2-360M's first
++    layer (2026-11-30), where k * cos and k have the same range because cos(0) is 1, so their
++    observers land a millionth apart. A difference that small is far below one quantization step,
++    so every quantize and dequantize at such a scale takes the first one met instead. The int8
++    cache scales are left exact (kv-quant files carry them)."""
++    canonical: list[float] = []
++    changed = []
++    for node in program.graph_module.graph.nodes:
++        if not _is(node, (_Q, _DQ)) or len(node.args) < 6 or node.args[5] != torch.int16:
++            continue
++        scale = node.args[1]
++        if not isinstance(scale, float):
++            continue
++        match = next((c for c in canonical if c != scale and abs(c - scale) <= SNAP_RELATIVE * max(abs(c), 1e-30)), None)
++        if match is None:
++            if scale not in canonical:
++                canonical.append(scale)
++            continue
++        changed.append((node, node.args))
++        node.args = (node.args[0], match, *node.args[2:])
++    if changed:
++        print(f"kv8: {len(changed)} int16 quantize ops snapped to a scale within {SNAP_RELATIVE:g}", file=sys.stderr)
++        program.graph_module.recompile()
++
++    def restore():
++        for node, args in changed:
++            node.args = args
++        if changed:
++            program.graph_module.recompile()
++
++    return restore
++
++
 +class _Converter:
 +    """mtk_converter's converter, with the int8 cache inputs and outputs kept out of the indices
 +    preprocess gives it to prepend a quantize to or append a dequantize to."""
@@ -486,6 +529,13 @@ index 0000000..d07bf7c
 +    original = backend.preprocess.__func__
 +
 +    def preprocess(cls, edge_program, module_compile_spec):
++        unsnap = snap_scales(edge_program)
++        try:
++            return _preprocess(cls, edge_program, module_compile_spec)
++        finally:
++            unsnap()
++
++    def _preprocess(cls, edge_program, module_compile_spec):
 +        skip_in, skip_out, restore = converter_form(edge_program)
 +        if not skip_in:
 +            restore()
