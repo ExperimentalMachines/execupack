@@ -52,6 +52,10 @@ on:
         description: Solve the 4-bit weights with GPTQ on NeuroPilot's grid (one solve per model, reused by every window)
         default: true
         type: boolean
+      codes_from_run:
+        description: "With gptq, reuse the codes an earlier run of this workflow solved for the same model and revision (its run id) instead of solving again"
+        default: ""
+        type: string
       publish_hf:
         description: Publish to the Hugging Face org in config/pipeline.yaml
         default: true
@@ -63,6 +67,7 @@ on:
 
 permissions:
   contents: write # GitHub releases
+  actions: read # another run's GPTQ codes (codes_from_run)
 
 concurrency:
   group: export-mtk-${{ inputs.model_id }}-${{ inputs.socs }}-${{ inputs.precision }}-${{ inputs.kv_bits }}-${{ inputs.prompt_tokens }}
@@ -118,7 +123,7 @@ jobs:
     # One solve per model: the codes are per linear, and the window changes only the cache and
     # the masks, not the weights.
     needs: targets
-    if: ${{ inputs.gptq && needs.targets.outputs.entries != '[]' }}
+    if: ${{ inputs.gptq && inputs.codes_from_run == '' && needs.targets.outputs.entries != '[]' }}
     runs-on: ${{ needs.targets.outputs.solve_runner }}
     timeout-minutes: 350
     env:
@@ -139,8 +144,10 @@ jobs:
           ls -la "$WORK_DIR/mtk-codes"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: mtk-gptq-${{ github.run_id }}
+          name: mtk-gptq-${{ inputs.codes_from_run || github.run_id }}
           path: ${{ env.WORK_DIR }}/mtk-codes
+          run-id: ${{ inputs.codes_from_run || github.run_id }}
+          github-token: ${{ github.token }}
           retention-days: 14
           if-no-files-found: error
 

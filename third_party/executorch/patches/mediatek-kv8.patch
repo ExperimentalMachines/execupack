@@ -1,9 +1,9 @@
 diff --git a/examples/mediatek/aot_utils/llm_utils/kv8.py b/examples/mediatek/aot_utils/llm_utils/kv8.py
 new file mode 100644
-index 0000000..d6759c8
+index 0000000..d07bf7c
 --- /dev/null
 +++ b/examples/mediatek/aot_utils/llm_utils/kv8.py
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,505 @@
 +# execupack: an 8-bit KV cache for the MediaTek LLM exports, kept as int8 in the runner's memory.
 +#
 +# Enabled by MTK_KV_BITS=8 in the export's environment; without it every function here is a
@@ -417,7 +417,26 @@ index 0000000..d6759c8
 +        text = mlir.decode("utf-8", "replace") if isinstance(mlir, (bytes, bytearray)) else str(mlir)
 +        head = next((line for line in text.splitlines() if "func" in line and "(" in line), "")
 +        print(f"kv8: converter signature: {head[:3000]}", file=sys.stderr)
++        _LAST_MLIR[0] = text
 +        return mlir
++
++
++_LAST_MLIR = [""]
++
++
++def _show_mlir(error: BaseException) -> None:
++    """The converter's MLIR around the line mtk_neuron's compiler names, for a compile that fails."""
++    import re
++
++    lines = _LAST_MLIR[0].splitlines()
++    print(f"kv8: compile failed ({type(error).__name__}); MLIR has {len(lines)} lines", file=sys.stderr)
++    # The compiler's own message (loc("-":<line>:<col>)) goes to the service's stderr, not into
++    # the exception, so without a line in it the head of the module is shown.
++    matches = sorted({int(m) for m in re.findall(r'loc\("-":(\d+):', str(error))})
++    spans = [(max(1, m - 8), m + 3) for m in matches[:3]] or [(1, 120)]
++    for first, last in spans:
++        for number in range(first, min(len(lines), last) + 1):
++            print(f"kv8: mlir {number}: {lines[number - 1][:2000]}", file=sys.stderr)
 +
 +
 +def _cache_io_op(node: Node) -> bool:
@@ -481,6 +500,9 @@ index 0000000..d6759c8
 +        try:
 +            print(f"kv8: int8 cache inputs {skip_in}, outputs {skip_out}", file=sys.stderr)
 +            return original(cls, edge_program, module_compile_spec)
++        except Exception as error:
++            _show_mlir(error)
++            raise
 +        finally:
 +            module.mtk_converter = real
 +            restore()
