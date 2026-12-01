@@ -1,0 +1,77 @@
+name: publish-mtk-run
+run-name: "Publish MediaTek run ${{ inputs.run_id }}"
+
+# Publishes the windows an export-mtk run built, from that run's artifacts, without exporting
+# again: for a run whose exports passed and whose publish steps did not. A re-export that changes
+# a shared file (MediaTek's embedding: the MT6989 Qwen3 re-exports of 2026-12-01 pad it with the
+# head) is refused by publish-hf while the folder's other windows stand on the old one, and the
+# export workflow publishes each window on its own; replace_shared withdraws those windows in the
+# first window's commit, and the run's other windows, on the new file, follow it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The export-mtk run whose window artifacts to publish
+        required: true
+        type: string
+      replace_shared:
+        description: Replace shared files (MediaTek's embedding) the folder's other windows were built on, withdrawing those windows
+        default: false
+        type: boolean
+      publish_release:
+        description: Also attach each window's files to a GitHub release
+        default: true
+        type: boolean
+
+permissions:
+  contents: write # GitHub releases
+  actions: read # the export run's artifacts
+
+concurrency:
+  group: publish-mtk-run-${{ inputs.run_id }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      REPLACE_SHARED: ${{ inputs.replace_shared }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-light
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: mtk-mt*
+          path: artifacts
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Publish each window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Set the HF_TOKEN repository secret (write access to the output org)"
+            exit 1
+          fi
+          shopt -s nullglob
+          dirs=(artifacts/mtk-mt*)
+          if [ ${#dirs[@]} -eq 0 ]; then
+            echo "::error::the run has no mtk-<chip>-* window artifacts"
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            for chip in "$dir"/mtk/*/; do
+              target=$(basename "$chip")
+              args=(publish-hf "$dir" --backend mtk --target "$target")
+              [ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)
+              python -m pipeline "${args[@]}"
+              if [ "$PUBLISH_RELEASE" = "true" ]; then
+                python -m pipeline publish-release "$dir" --backend mtk --target "$target"
+              fi
+            done
+          done

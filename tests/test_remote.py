@@ -227,3 +227,13 @@ def test_only_the_export_reads_another_runs_codes_and_the_solve_uploads_its_own(
     download = text.split("actions/download-artifact")[1].split("- name:")[0]
     assert "name: mtk-gptq-${{ github.run_id }}" in upload and "run-id" not in upload
     assert "run-id: ${{ inputs.codes_from_run || github.run_id }}" in download
+
+
+def test_a_finished_mediatek_run_is_published_from_its_artifacts_with_inputs_only_through_env():
+    text = (settings.ROOT / ".github/workflows/publish-mtk-run.yml").read_text(encoding="utf-8")
+    run_blocks = text.split("run: |", 1)[1]
+    assert "${{" not in run_blocks  # no input reaches the shell except through env
+    assert "REPLACE_SHARED: ${{ inputs.replace_shared }}" in text
+    assert "run-id: ${{ inputs.run_id }}" in text and "pattern: mtk-mt*" in text
+    assert '[ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)' in text
+    assert 'python -m pipeline publish-release "$dir" --backend mtk --target "$target"' in text
