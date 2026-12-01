@@ -230,10 +230,12 @@ def test_only_the_export_reads_another_runs_codes_and_the_solve_uploads_its_own(
 
 
 def test_a_finished_mediatek_run_is_published_from_its_artifacts_with_inputs_only_through_env():
-    text = (settings.ROOT / ".github/workflows/publish-mtk-run.yml").read_text(encoding="utf-8")
-    run_blocks = text.split("run: |", 1)[1]
-    assert "${{" not in run_blocks  # no input reaches the shell except through env
-    assert "REPLACE_SHARED: ${{ inputs.replace_shared }}" in text
-    assert "run-id: ${{ inputs.run_id }}" in text and "pattern: mtk-mt*" in text
-    assert '[ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)' in text
-    assert 'python -m pipeline publish-release "$dir" --backend mtk --target "$target"' in text
+    text = (settings.ROOT / ".github/workflows/export-mtk.yml").read_text(encoding="utf-8")
+    job = text.split("\n  publish_from_run:\n", 1)[1]
+    assert "if: ${{ inputs.publish_from_run != '' }}" in job
+    assert "${{" not in job.split("run: |", 1)[1]  # no input reaches the shell except through env
+    assert "run-id: ${{ inputs.publish_from_run }}" in job and "pattern: mtk-mt*" in job
+    assert '[ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)' in job
+    assert 'python -m pipeline publish-release "$dir" --backend mtk --target "$target"' in job
+    # and the export jobs stand down
+    assert "    if: ${{ inputs.publish_from_run == '' }}\n    runs-on: blacksmith-2vcpu-ubuntu-2404-arm" in text

@@ -64,6 +64,14 @@ on:
         description: Attach the files to a GitHub release
         default: true
         type: boolean
+      replace_shared:
+        description: Replace shared files (MediaTek's embedding) the folder's other windows were built on, withdrawing those windows in the same commit
+        default: false
+        type: boolean
+      publish_from_run:
+        description: "Export nothing: publish the windows this workflow's run (its id) built, from that run's artifacts"
+        default: ""
+        type: string
 
 permissions:
   contents: write # GitHub releases
@@ -76,6 +84,7 @@ concurrency:
 jobs:
   targets:
     # Hub metadata only, no model download: it reads a config.json and does arithmetic.
+    if: ${{ inputs.publish_from_run == '' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404-arm
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -262,15 +271,72 @@ jobs:
 
       - name: Publish to Hugging Face
         if: inputs.publish_hf && env.SKIPPED != '1'
+        env:
+          REPLACE_SHARED: ${{ inputs.replace_shared }}
         run: |
           if [ -z "$HF_TOKEN" ]; then
             echo "::error::Set the HF_TOKEN repository secret (write access to the output org)"
             exit 1
           fi
-          python -m pipeline publish-hf "$WORK_DIR/out" --backend mtk --target "$TARGET"
+          args=(publish-hf "$WORK_DIR/out" --backend mtk --target "$TARGET")
+          [ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)
+          python -m pipeline "${args[@]}"
 
       - name: Publish GitHub release
         if: inputs.publish_release && env.SKIPPED != '1'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -m pipeline publish-release "$WORK_DIR/out" --backend mtk --target "$TARGET"
+
+  publish_from_run:
+    # A run whose exports passed and whose publish steps did not (a re-export that changes the
+    # shared embedding is refused window by window while the folder's other windows stand on the
+    # old one: MT6989 Qwen3-0.6B, run 46720396142). Publishes from that run's artifacts without
+    # exporting again; with replace_shared the first window withdraws the old windows and the
+    # run's other windows, on the new file, follow it.
+    if: ${{ inputs.publish_from_run != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      REPLACE_SHARED: ${{ inputs.replace_shared }}
+      PUBLISH_HF: ${{ inputs.publish_hf }}
+      PUBLISH_RELEASE: ${{ inputs.publish_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-light
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: mtk-mt*
+          path: artifacts
+          run-id: ${{ inputs.publish_from_run }}
+          github-token: ${{ github.token }}
+      - name: Publish each window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH_HF" = "true" ] && [ -z "$HF_TOKEN" ]; then
+            echo "::error::Set the HF_TOKEN repository secret (write access to the output org)"
+            exit 1
+          fi
+          shopt -s nullglob
+          dirs=(artifacts/mtk-mt*)
+          if [ ${#dirs[@]} -eq 0 ]; then
+            echo "::error::the run has no mtk-<chip>-* window artifacts"
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            for chip in "$dir"/mtk/*/; do
+              target=$(basename "$chip")
+              if [ "$PUBLISH_HF" = "true" ]; then
+                args=(publish-hf "$dir" --backend mtk --target "$target")
+                [ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)
+                python -m pipeline "${args[@]}"
+              fi
+              if [ "$PUBLISH_RELEASE" = "true" ]; then
+                python -m pipeline publish-release "$dir" --backend mtk --target "$target"
+              fi
+            done
+          done
