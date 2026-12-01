@@ -325,6 +325,11 @@ calling ExecuTorch's own script in compile-only mode:
   A16W8 decode speed with ~40% less memory, answers matching fp32 on short and long prompts for
   SmolLM2 and LFM2.5, but Llama-3.2-1B loses long-prompt answers and Qwen3 does not fit that
   Android 14 tablet's APU memory pool.
+  For **MT6991** (Dimensity 9400+, findings 54-56) LFM2.5-1.2B, Gemma 3 1B and Qwen3-0.6B are
+  built at 2k but not published: LFM2.5 runs right; Gemma 3 and Qwen3 come out wrong because
+  the MT6991 NPU writes its logits in misaligned 65,535-row bands (finding 55), which also
+  breaks the published A16W8 MT6991 builds of both; and Qwen3-0.6B's int8 cache loses long
+  prompts (finding 56).
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,
