@@ -330,6 +330,20 @@ calling ExecuTorch's own script in compile-only mode:
   the MT6991 NPU writes its logits in misaligned 65,535-row bands (finding 55), which also
   breaks the published A16W8 MT6991 builds of both; and Qwen3-0.6B's int8 cache loses long
   prompts (finding 56).
+  **Every KV cache is 8-bit** (decided 2026-12-02): a model that loses quality at 8 bits gets a
+  finer scheme, not a wider cache. Every 8-bit export folds per-dimension key scales into the
+  weights (`pipeline/mtk_kfold.py`, finding 57), which fixes Qwen3-0.6B at no runtime cost, and
+  every export pads a head that would split into misaligned bands (`pipeline/mtk_head.py`); the
+  MT6989 NPU misplaces bands too (finding 59). With both, the three MT6991 builds answer short
+  and long prompts right on the tablet without any runner remap, and the 8-bit cache is 2.5x
+  the decode speed of MediaTek's own fp32 cache with 47% less memory (finding 58). Llama 3's
+  RoPE scaling goes in the runner block (`rope_llama3_*`): a plain table loses its long-prompt
+  answers on the MT6989 tablet (finding 59). The MT6989 Qwen3, Gemma 3 and Llama builds are
+  re-exported and republished with these (`publish_from_run` publishes a run's artifacts with
+  `replace_shared` when the embedding changes; an immutable release gets a digest-tagged one).
+  Open: the Android 14 MT6989 tablets' APU import limit (SmolLM2-360M 4k, Llama-1B 4k and
+  Qwen3 do not load), suspected to be finding 52's per-layer prompt delegates (`skip_dim_order`
+  trial); the app's engine still has to read int8 caches, `kv_quant` and `rope_llama3_*`.
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,
