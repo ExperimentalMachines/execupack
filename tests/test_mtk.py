@@ -770,3 +770,24 @@ def test_the_tool_python_keeps_its_venv_path_rather_than_the_interpreter_it_link
     monkeypatch.chdir(tmp_path)
     assert export_mtk.absolute_tool("venv/bin/python") == str(venv_python)
     assert export_mtk.absolute_tool(str(venv_python)) == str(venv_python)
+
+
+def test_a_llama3_scaled_rope_reaches_the_runner_and_plain_rope_adds_nothing():
+    llama = {
+        "rope_theta": 500000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "factor": 32.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192,
+        },
+    }
+    assert export_mtk.llama3_rope_settings(llama) == {
+        "rope_llama3_factor": 32.0,
+        "rope_llama3_low": 1.0,
+        "rope_llama3_high": 4.0,
+        "rope_llama3_orig": 8192,
+    }
+    assert export_mtk.llama3_rope_settings({"rope_theta": 100000.0}) == {}  # SmolLM2
+    assert export_mtk.llama3_rope_settings({"rope_scaling": {"rope_type": "linear", "factor": 8.0}}) == {}

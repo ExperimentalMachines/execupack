@@ -411,6 +411,26 @@ def runner_settings(config: dict, recipe: settings.MtkRecipe, bos: int | None, e
         "eos_tokens": eos,
         "tokenizer_type": "hf",
         **gemma3_runner_settings(config),
+        **llama3_rope_settings(c),
+    }
+
+
+def llama3_rope_settings(c: dict) -> dict:
+    """Llama 3's RoPE frequency scaling, for a runner that builds the rotary table itself.
+
+    The export calibrates with it (mediatek-rope-theta.patch), but rot_emb_base alone gives a
+    runner the plain table. On a Dimensity 9300+ the published Llama-3.2-1B (W4 A16 KV8, 2k)
+    answers the 1.3k-token needle with the scaled table and refuses it with the plain one
+    (docs/research finding 58); fp32 on the host answers with either. Named as the runner flags
+    that apply it (--rope_llama3_factor, _low, _high, _orig)."""
+    scaling = families.rope_scaling(c)
+    if not scaling or (scaling.get("rope_type") or scaling.get("type")) != "llama3":
+        return {}
+    return {
+        "rope_llama3_factor": float(scaling["factor"]),
+        "rope_llama3_low": float(scaling.get("low_freq_factor", 1.0)),
+        "rope_llama3_high": float(scaling.get("high_freq_factor", 4.0)),
+        "rope_llama3_orig": int(scaling["original_max_position_embeddings"]),
     }
 
 
