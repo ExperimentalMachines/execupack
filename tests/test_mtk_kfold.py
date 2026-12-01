@@ -5,8 +5,9 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
+from test_mtk_gptq import hessian, neuropilot_codes  # noqa: E402  (pytest puts tests/ on sys.path)
+
 from pipeline import mtk_gptq, mtk_kfold  # noqa: E402
-from tests.test_mtk_gptq import hessian, neuropilot_codes  # noqa: E402
 
 TINY = dict(vocab_size=64, hidden_size=64, intermediate_size=64, num_attention_heads=4, num_key_value_heads=2)
 
