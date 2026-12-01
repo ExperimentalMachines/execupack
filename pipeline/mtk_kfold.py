@@ -114,7 +114,7 @@ def measure(model, samples, lay: Layout) -> dict[int, object]:
     try:
         with torch.no_grad():
             for ids in samples:
-                model(torch.tensor([ids]))
+                model(torch.tensor([ids], device=model.device))
     finally:
         for h in hooks:
             h.remove()
