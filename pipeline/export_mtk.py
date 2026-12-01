@@ -525,14 +525,18 @@ def apply_gptq(
         raise ExportError(
             f"the codes in {codes_dir} were solved from revision {meta.get('revision')}, this export is {revision}"
         )
-    report = work_dir / "gptq-applied.json"
+    return tool_module(
+        tool_python, ["pipeline.mtk_gptq", "apply", "--codes", str(codes_dir), "--weights", str(weight_dir),
+                      "--model-type", model_type], work_dir / "gptq-applied.json",
+    )  # fmt: skip
+
+
+def tool_module(tool_python: str, module_args: list[str], report: Path) -> dict:
+    """Run one of this package's modules in MediaTek's tool environment, where torch and
+    transformers are, and return the JSON it writes to ``report``."""
     env = tool_env(tool_python, dict(os.environ))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO_ROOT), env.get("PYTHONPATH")) if p)
-    subprocess.run(
-        [tool_python, "-m", "pipeline.mtk_gptq", "apply", "--codes", str(codes_dir), "--weights", str(weight_dir),
-         "--model-type", model_type, "--report", str(report)],
-        check=True, cwd=REPO_ROOT, env=env,
-    )  # fmt: skip
+    subprocess.run([tool_python, "-m", *module_args, "--report", str(report)], check=True, cwd=REPO_ROOT, env=env)
     return json.loads(report.read_text(encoding="utf-8"))
 
 
@@ -668,11 +672,24 @@ def run(
     started = time.time()
     hub.download(source, weight_dir)
     weights = None
+    model_type = families.text_config(source.config).get("model_type") or ""
     if weights_from:
-        weights = apply_gptq(
-            tool_python, Path(weights_from).resolve(), weight_dir,
-            families.text_config(source.config).get("model_type") or "", source.sha, work_dir,
+        weights = apply_gptq(tool_python, Path(weights_from).resolve(), weight_dir, model_type, source.sha, work_dir)
+    key_scales = None
+    if kv:
+        # Per-dimension key scales in the weights (pipeline/mtk_kfold.py, finding 57), measured on
+        # the prompts this export calibrates on, before the config is rewritten in MediaTek's spelling.
+        prompts_file = Path(dataset) if Path(dataset).is_absolute() else examples_dir / dataset
+        key_scales = tool_module(
+            tool_python, ["pipeline.mtk_kfold", "--weights", str(weight_dir), "--prompts", str(prompts_file),
+                          "--model-type", model_type], work_dir / "key-scales.json",
         )  # fmt: skip
+    # Zero rows until the head splits into bands the MT6991 NPU writes in place (pipeline/mtk_head.py,
+    # finding 55); a head that already does is left alone.
+    head = tool_module(
+        tool_python, ["pipeline.mtk_head", "--weights", str(weight_dir), "--model-type", model_type],
+        work_dir / "head.json",
+    )  # fmt: skip
     tokenizer, licenses = copy_side_files(source, weight_dir, out_dir)
     # The MediaTek script reads the weights' own config.json: give it the keys it expects
     # (hub.normalize_config: the first LFM2 checkpoints spell them the older way).
@@ -738,6 +755,8 @@ def run(
     check = structural_check(tool_python, chunks, exp, recipe)
     runner = {
         **runner_settings(source.config, recipe, bos, eos),
+        # The logits' width: the head's rows, zero rows included (pipeline/mtk_head.py).
+        "vocab_size": head["head_rows"],
         # mtk_llama_executor_runner --cache_type; a runner that hands the cache to another engine
         # dequantizes with kv_quant's scales (zero point 0). Inputs and outputs are indexed in each
         # chunk's own method signature, and every output shares the scale of the input it becomes.
@@ -759,6 +778,7 @@ def run(
     ]
     report = {
         **({"weights": weights} if weights else {}),
+        "head": head,
         **(
             {
                 "kv_cache": {
@@ -766,6 +786,7 @@ def run(
                     "dtype": "int8",
                     "scheme": "per-tensor symmetric, one scale per layer's K or V",
                     "io": "int8 cache inputs and outputs",
+                    **({"key_scales": key_scales} if key_scales else {}),
                 }
             }
             if kv
