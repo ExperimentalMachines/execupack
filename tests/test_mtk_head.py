@@ -82,6 +82,21 @@ def test_a_tied_head_is_untied_and_padded_with_zero_rows_and_the_embedding_stays
     assert report == {"vocab_size": 150, "head_rows": 168, "padded": 18, "untied": True}
 
 
+def test_a_tied_checkpoint_that_also_stores_its_head_is_untied(tmp_path, monkeypatch):
+    # Qwen3-0.6B: tie_word_embeddings is true and model.safetensors holds lm_head.weight too.
+    pytest.importorskip("torch")
+    from safetensors.torch import load_file
+
+    monkeypatch.setattr(mtk_head, "BAND_ROWS", 64)
+    weights, _ = checkpoint(tmp_path, "qwen3", 150, tied=False)
+    config = json.loads((weights / "config.json").read_text())
+    (weights / "config.json").write_text(json.dumps({**config, "tie_word_embeddings": True}))
+
+    assert mtk_head.pad(weights, "qwen3")["untied"] is True
+    assert load_file(str(weights / "model.safetensors"))["lm_head.weight"].shape == (168, 4)
+    assert json.loads((weights / "config.json").read_text())["tie_word_embeddings"] is False
+
+
 def test_an_untied_head_is_padded_where_mediatek_reads_it(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from safetensors.torch import load_file

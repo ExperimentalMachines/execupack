@@ -90,11 +90,17 @@ def pad(weight_dir: Path, model_type: str) -> dict:
         state.update(load_file(str(f)))
     head_key = mtk_gptq.HEAD_KEYS.get(model_type, "lm_head.weight")
     embed_key = next((k for k in state if k.endswith("embed_tokens.weight")), None)
-    if head_key not in state:  # tied: the head becomes its own tensor, the embedding stays
+    # A tied head becomes its own tensor and the config says so, or MediaTek's loader would read
+    # the unpadded embedding as the head (modeling_common.py load_weights: tie_word_embeddings
+    # takes embed_tokens.weight). Some tied checkpoints store lm_head.weight as well (Qwen3-0.6B).
+    if head_key not in state:
         if embed_key is None:
             raise SystemExit(f"{weight_dir} has neither {head_key} nor an embed_tokens.weight")
         state[head_key] = state[embed_key].clone()
+    if head_key not in state or any(text.get(k) or config.get(k) for k in mtk_gptq.UNTIE):
         config.update(mtk_gptq.UNTIE)
+        if config is not text:
+            text.update(mtk_gptq.UNTIE)
         report["untied"] = True
     head = state[head_key]
     if head.shape[0] != vocab:
