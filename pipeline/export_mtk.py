@@ -748,7 +748,8 @@ def run(
     embedding = backend_dir / embedding_name
     shutil.move(str(weight_dir / f"embedding_{weight_dir.name}_fp32.bin"), embedding)
     c = families.text_config(source.config)
-    expected_bytes = int(c["vocab_size"]) * int(c["hidden_size"]) * 4
+    # As wide as the head: pipeline/mtk_head.py pads both with the same zero rows.
+    expected_bytes = head["head_rows"] * int(c["hidden_size"]) * 4
     if embedding.stat().st_size != expected_bytes:
         raise ExportError(f"embedding table is {embedding.stat().st_size:,} B, expected {expected_bytes:,} B")
 

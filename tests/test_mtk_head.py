@@ -63,7 +63,7 @@ def checkpoint(tmp_path, model_type, vocab, tied, head_key="lm_head.weight"):
     return weights, state
 
 
-def test_a_tied_head_is_untied_and_padded_with_zero_rows_and_the_embedding_stays(tmp_path, monkeypatch):
+def test_a_tied_head_is_untied_and_the_head_and_embedding_padded_with_zero_rows(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from safetensors.torch import load_file
 
@@ -76,7 +76,10 @@ def test_a_tied_head_is_untied_and_padded_with_zero_rows_and_the_embedding_stays
     assert written["lm_head.weight"].shape == (168, 4)
     assert torch.equal(written["lm_head.weight"][:150], state["model.embed_tokens.weight"])
     assert not written["lm_head.weight"][150:].any()
-    assert torch.equal(written["model.embed_tokens.weight"], state["model.embed_tokens.weight"])
+    # The embedding keeps every real row and gets the same zero rows, as wide as the config says.
+    assert written["model.embed_tokens.weight"].shape == (168, 4)
+    assert torch.equal(written["model.embed_tokens.weight"][:150], state["model.embed_tokens.weight"])
+    assert not written["model.embed_tokens.weight"][150:].any()
     config = json.loads((weights / "config.json").read_text())
     assert config["vocab_size"] == 168 and config["tie_word_embeddings"] is False
     assert report == {"vocab_size": 150, "head_rows": 168, "padded": 18, "untied": True}

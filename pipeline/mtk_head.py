@@ -11,8 +11,12 @@ band; LFM2.5 65,536 = 2 x 32,768; Llama 3 128,256 = 2 x 64,128).
 So the head gets zero rows until it splits into equal bands of a multiple of 8: Qwen3 151,944
 (3 x 50,648), Gemma 3 262,160 (5 x 52,432). A zero row with a zero bias is a logit of exactly 0,
 far under any real top logit, at ids no tokenizer produces (Qwen3's head already has 267 such
-rows past its tokenizer). The token embedding the runner reads stays as it was: a tied head is
-written untied first, as mtk_gptq.apply does for GPTQ.
+rows past its tokenizer). A tied head is written untied first, as mtk_gptq.apply does for GPTQ.
+The token embedding gets the same zero rows, which no token id reaches: MediaTek's scripts build
+their calibration embedding as nn.Embedding(vocab_size, hidden_size) and load the checkpoint's
+table into it (aot_utils/llm_utils/utils.py get_embedding_layer), so it must be as wide as the
+config says (MT6991 Gemma 3 export run 46699401234 stopped there), and the runner's embedding
+file is then that wide too.
 
     python -m pipeline.mtk_head --weights <dir> --model-type <t> [--report <json>]
 
@@ -93,11 +97,12 @@ def pad(weight_dir: Path, model_type: str) -> dict:
     # A tied head becomes its own tensor and the config says so, or MediaTek's loader would read
     # the unpadded embedding as the head (modeling_common.py load_weights: tie_word_embeddings
     # takes embed_tokens.weight). Some tied checkpoints store lm_head.weight as well (Qwen3-0.6B).
-    if head_key not in state:
+    no_head = head_key not in state
+    if no_head:
         if embed_key is None:
             raise SystemExit(f"{weight_dir} has neither {head_key} nor an embed_tokens.weight")
         state[head_key] = state[embed_key].clone()
-    if head_key not in state or any(text.get(k) or config.get(k) for k in mtk_gptq.UNTIE):
+    if no_head or any(text.get(k) or config.get(k) for k in mtk_gptq.UNTIE):
         config.update(mtk_gptq.UNTIE)
         if config is not text:
             text.update(mtk_gptq.UNTIE)
@@ -106,6 +111,9 @@ def pad(weight_dir: Path, model_type: str) -> dict:
     if head.shape[0] != vocab:
         raise SystemExit(f"{head_key} has {head.shape[0]} rows, config.json's vocab_size is {vocab}")
     state[head_key] = torch.cat([head, head.new_zeros(width - vocab, head.shape[1])]).contiguous()
+    if embed_key is not None:
+        embed = state[embed_key]
+        state[embed_key] = torch.cat([embed, embed.new_zeros(width - vocab, embed.shape[1])]).contiguous()
     bias_key = head_key.removesuffix("weight") + "bias"
     if bias_key in state:
         bias = state[bias_key]
