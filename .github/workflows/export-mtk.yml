@@ -322,7 +322,9 @@ jobs:
             exit 1
           fi
           shopt -s nullglob
+          # One matching artifact is unpacked into artifacts/ itself, several each into its own folder.
           dirs=(artifacts/mtk-mt*)
+          [ -d artifacts/mtk ] && dirs+=(artifacts)
           if [ ${#dirs[@]} -eq 0 ]; then
             echo "::error::the run has no mtk-<chip>-* window artifacts"
             exit 1
