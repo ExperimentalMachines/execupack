@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -392,6 +393,14 @@ def release_tag(report: dict) -> str:
     return f"{name}-{report['backend']}{target}-{label}-{report['source']['sha'][:7]}"
 
 
+def files_digest(report: dict) -> str:
+    """sha256 over a window's files as its report lists them (path and sha256 of each)."""
+    h = hashlib.sha256()
+    for f in sorted(report["files"], key=lambda f: f["path"]):
+        h.update(f"{f['path']} {f['sha256']}\n".encode())
+    return h.hexdigest()
+
+
 def release_notes(report: dict, hf_url: str | None) -> str:
     lines = [
         f"{manifest.BACKEND_TITLES[report['backend']]} export of "
@@ -496,7 +505,23 @@ def publish_release(
         time.sleep(30 * (attempt + 1))
     # The release exists (a re-run of the same window, or a create that answered 5xx after
     # creating it): replace its assets and notes, and with them the GPU release they gated.
-    subprocess.run(["gh", "release", "upload", tag, "--clobber", *assets], check=True)
+    uploaded = subprocess.run(["gh", "release", "upload", tag, "--clobber", *assets], capture_output=True, text=True)
+    if uploaded.returncode != 0:
+        output = uploaded.stderr + uploaded.stdout
+        if "immutable release" not in output:
+            raise RuntimeError(f"gh release upload failed: {output.strip()[-2000:]}")
+        # The repository's releases are immutable ("Cannot delete asset from an immutable
+        # release", MT6989 Qwen3-4B-Instruct-2507 re-export 46720445472): a re-export of the same
+        # revision with other files gets a release of its own, named by its files, so the same
+        # files make the same tag and a re-run of a released export changes nothing.
+        tag = f"{tag}-{files_digest(report)[:7]}"
+        again = ["gh", "release", "create", tag, "--title", tag, "--notes", notes, *assets]
+        created = subprocess.run(again, capture_output=True, text=True)
+        if created.returncode != 0 and "already exists" not in created.stderr + created.stdout:
+            raise RuntimeError(f"gh release create failed: {created.stderr.strip()[-2000:]}")
+        if backend == "xnnpack":
+            withdraw_orphaned_gpu_release(report)
+        return tag
     try:
         subprocess.run(["gh", "release", "edit", tag, "--notes", notes], check=True)
     finally:

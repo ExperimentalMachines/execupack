@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -723,3 +724,45 @@ def test_a_clash_with_another_backends_report_is_refused_even_with_replace_share
     with pytest.raises(ValueError, match="another backend's reports"):
         publish.publish_hf(out, "mtk", "mt6991", replace_shared=True)
     assert hub.commits == []
+
+
+def released_twice(tmp_path, monkeypatch, upload_error):
+    """Publish an xnnpack 2k window whose release already exists; return the gh calls made."""
+    out = tmp_path / "out"
+    (out / "xnnpack").mkdir(parents=True)
+    (out / "tokenizer.json").write_text("{}")
+    (out / "xnnpack" / "Qwen3-1.7B-8da4w-2k.pte").write_bytes(b"pte")
+    (out / "xnnpack" / "export-report-2k.json").write_text(json.dumps(report(2048)))
+    monkeypatch.setattr(publish, "require_same_bytes", lambda out_dir, report: None)
+    monkeypatch.setattr(publish, "withdraw_orphaned_gpu_release", lambda report: None)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command[:4])
+        if command[:3] == ["gh", "release", "create"] and len(calls) == 1:
+            exists = "a release with the same tag name already exists"
+            return subprocess.CompletedProcess(command, 1, stdout="", stderr=exists)
+        if command[:3] == ["gh", "release", "upload"]:
+            return subprocess.CompletedProcess(command, 1 if upload_error else 0, stdout="", stderr=upload_error)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(publish.subprocess, "run", fake_run)
+    return publish.publish_release(out, "xnnpack"), calls
+
+
+def test_a_re_export_over_an_immutable_release_gets_a_release_named_by_its_files(tmp_path, monkeypatch):
+    tag, calls = released_twice(tmp_path, monkeypatch, "HTTP 422: Cannot delete asset from an immutable release")
+    digest = publish.files_digest(report(2048))[:7]
+    assert tag == f"Qwen3-1.7B-xnnpack-2k-abcdef0-{digest}"
+    assert calls[-1] == ["gh", "release", "create", tag]
+
+
+def test_a_mutable_release_is_still_updated_in_place(tmp_path, monkeypatch):
+    tag, calls = released_twice(tmp_path, monkeypatch, "")
+    assert tag == "Qwen3-1.7B-xnnpack-2k-abcdef0"
+    assert ["gh", "release", "edit", tag] in calls
+
+
+def test_another_upload_failure_is_still_an_error(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        released_twice(tmp_path, monkeypatch, "HTTP 500: server error")
