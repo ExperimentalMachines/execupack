@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,6 +172,11 @@ def prompt_samples(tokenizer, prompts_file: Path) -> list[list[int]]:
 
 
 def run(weight_dir: Path, prompts_file: Path, model_type: str) -> dict:
+    # MediaTek's tool environment carries a torchvision built for another torch, which fails on
+    # import ("operator torchvision::nms does not exist", export run 46696568379), and transformers'
+    # model code imports torchvision whenever it is installed. A text model never needs it, and a
+    # None entry makes transformers find it absent.
+    sys.modules.setdefault("torchvision", None)
     import torch
     from safetensors.torch import load_file, save_file
     from transformers import AutoModelForCausalLM, AutoTokenizer
