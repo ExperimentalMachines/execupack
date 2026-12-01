@@ -44,6 +44,10 @@ on:
         description: "16 to give attention a 16-bit copy of the 8-bit cache (a fallback for a compiler that refuses 16x8 matmuls); empty to read the cache as it is"
         default: ""
         type: string
+      skip_dim_order:
+        description: Lower without dim-order ops (mediatek-skip-dim-order.patch), so the prompt graph is not split into one delegate per layer (finding 52)
+        default: false
+        type: boolean
       runner:
         description: "Blacksmith x86 label for every window instead of the one mtk-matrix sizes (Gemma 3's measured peak, 61 GB at 2k, is above its estimate)"
         default: ""
@@ -185,6 +189,7 @@ jobs:
       # "none" for the recipe's own cache: a dispatch cannot send an empty value over the default.
       MTK_KV_BITS: ${{ inputs.kv_bits != 'none' && inputs.kv_bits || '' }}
       MTK_KV_MATMUL_BITS: ${{ inputs.kv_matmul_bits }}
+      MTK_SKIP_DIM_ORDER: ${{ inputs.skip_dim_order && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

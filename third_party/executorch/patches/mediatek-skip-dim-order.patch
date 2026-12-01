@@ -1,0 +1,72 @@
+diff --git a/examples/mediatek/model_export_scripts/gemma.py b/examples/mediatek/model_export_scripts/gemma.py
+index 7f7d1d1..08f8e0b 100644
+--- a/examples/mediatek/model_export_scripts/gemma.py
++++ b/examples/mediatek/model_export_scripts/gemma.py
+@@ -460,7 +460,12 @@ def export_to_et_ir(
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+-    edge_compile_config = exir.EdgeCompileConfig(_check_ir_validity=False)
++    # execupack: MTK_SKIP_DIM_ORDER=1 keeps the attention output's transpose-reshape copy as
++    # aten.clone instead of dim_order_ops._clone_dim_order, which NeuroPilot's partitioner
++    # refuses, splitting every prompt graph into one delegate per layer (docs/research finding 52).
++    edge_compile_config = exir.EdgeCompileConfig(
++        _check_ir_validity=False, _skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"
++    )
+ 
+     model_shared_key_name = f"{exp_name}_{chunk_idx}"
+ 
+diff --git a/examples/mediatek/model_export_scripts/lfm2.py b/examples/mediatek/model_export_scripts/lfm2.py
+index 8068a95..5431d5b 100644
+--- a/examples/mediatek/model_export_scripts/lfm2.py
++++ b/examples/mediatek/model_export_scripts/lfm2.py
+@@ -333,7 +333,12 @@ def lower_chunk(
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+-    edge_compile_config = exir.EdgeCompileConfig(_check_ir_validity=False)
++    # execupack: MTK_SKIP_DIM_ORDER=1 keeps the attention output's transpose-reshape copy as
++    # aten.clone instead of dim_order_ops._clone_dim_order, which NeuroPilot's partitioner
++    # refuses, splitting every prompt graph into one delegate per layer (docs/research finding 52).
++    edge_compile_config = exir.EdgeCompileConfig(
++        _check_ir_validity=False, _skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"
++    )
+ 
+     model_shared_key_name = f"{exp_name}_{chunk_idx}"
+ 
+diff --git a/examples/mediatek/model_export_scripts/llama.py b/examples/mediatek/model_export_scripts/llama.py
+index 5673553..9d09747 100644
+--- a/examples/mediatek/model_export_scripts/llama.py
++++ b/examples/mediatek/model_export_scripts/llama.py
+@@ -389,7 +389,12 @@ def export_to_et_ir(
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+-    edge_compile_config = exir.EdgeCompileConfig(_check_ir_validity=False)
++    # execupack: MTK_SKIP_DIM_ORDER=1 keeps the attention output's transpose-reshape copy as
++    # aten.clone instead of dim_order_ops._clone_dim_order, which NeuroPilot's partitioner
++    # refuses, splitting every prompt graph into one delegate per layer (docs/research finding 52).
++    edge_compile_config = exir.EdgeCompileConfig(
++        _check_ir_validity=False, _skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"
++    )
+ 
+     model_shared_key_name = f"{exp_name}_{chunk_idx}"
+ 
+diff --git a/examples/mediatek/model_export_scripts/qwen.py b/examples/mediatek/model_export_scripts/qwen.py
+index 15ff2ed..0536f6e 100644
+--- a/examples/mediatek/model_export_scripts/qwen.py
++++ b/examples/mediatek/model_export_scripts/qwen.py
+@@ -390,7 +390,12 @@ def export_to_et_ir(
+ 
+     method_to_edge_program = {}
+     method_to_partitioner = {}
+-    edge_compile_config = exir.EdgeCompileConfig(_check_ir_validity=False)
++    # execupack: MTK_SKIP_DIM_ORDER=1 keeps the attention output's transpose-reshape copy as
++    # aten.clone instead of dim_order_ops._clone_dim_order, which NeuroPilot's partitioner
++    # refuses, splitting every prompt graph into one delegate per layer (docs/research finding 52).
++    edge_compile_config = exir.EdgeCompileConfig(
++        _check_ir_validity=False, _skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"
++    )
+ 
+     model_shared_key_name = f"{exp_name}_{chunk_idx}"
+ 

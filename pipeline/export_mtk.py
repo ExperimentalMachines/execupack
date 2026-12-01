@@ -128,6 +128,9 @@ PER_LAYER_STATE_SCRIPTS = frozenset({"lfm2.py"})
 # 16a4w recipes do with annotate_kv_8bit) and makes the cache inputs and outputs int8 tensors, so a
 # runner holds the cache in a quarter of the memory. Each chunk's scales land in kv-quant-<i>.json.
 KV8_MARKER = "quantizer = kv8.quantizer(precision)"
+# third_party/executorch/patches/mediatek-skip-dim-order.patch: MTK_SKIP_DIM_ORDER=1 lowers
+# without dim-order ops, so the prompt graph is one delegate per chunk (finding 52).
+SKIP_DIM_ORDER_MARKER = '_skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"'
 KV8_SCRIPTS = ("qwen.py", "llama.py", "gemma.py", "lfm2.py")
 
 
@@ -162,7 +165,20 @@ TOOL_PACKAGES = ("executorch", "torch", "torchao", "transformers", "mtk_converte
 _LOAD_PROGRAM = """
 import json, sys
 from executorch.runtime import Runtime
-print(json.dumps(sorted(Runtime.get().load_program(sys.argv[1]).method_names)))
+names = sorted(Runtime.get().load_program(sys.argv[1]).method_names)
+calls = None
+try:  # delegate calls per method from the flatbuffer (pipeline/smoke.py delegates): telemetry only
+    from executorch.exir._serialize._program import deserialize_pte_binary
+    from executorch.exir.schema import DelegateCall
+    parsed = deserialize_pte_binary(open(sys.argv[1], "rb").read())
+    program = getattr(parsed, "program", parsed)
+    calls = {
+        plan.name: sum(1 for c in plan.chains for i in c.instructions if isinstance(i.instr_args, DelegateCall))
+        for plan in program.execution_plan
+    }
+except Exception as error:
+    print(f"delegate count unavailable: {error}", file=sys.stderr)
+print(json.dumps({"methods": names, "delegate_calls": calls}))
 """
 _VERSIONS = """
 import json, re, sys
@@ -457,19 +473,31 @@ def gemma3_runner_settings(config: dict) -> dict:
 def structural_check(tool_python: str, chunks: list[Path], exp: str, recipe: settings.MtkRecipe) -> dict:
     problems = []
     methods = {}
+    delegate_calls = {}
     for i, pte in enumerate(chunks):
         result = subprocess.run([tool_python, "-c", _LOAD_PROGRAM, str(pte)], capture_output=True, text=True)
         if result.returncode != 0:
             problems.append(f"{pte.name} did not load: {result.stderr.strip()[-500:]}")
             continue
         found = json.loads(result.stdout.strip().splitlines()[-1])
-        methods[pte.name] = found
+        methods[pte.name] = found["methods"]
+        # How many NeuroPilot delegates each method runs: one per chunk unless the partitioner
+        # split the graph (finding 52: one per layer in every prompt graph, each importing its
+        # own buffers into the APU).
+        if found.get("delegate_calls") is not None:
+            delegate_calls[pte.name] = found["delegate_calls"]
         wanted = method_names(exp, recipe, i)
-        if found != wanted:
-            problems.append(f"{pte.name} has methods {found}, expected {wanted}")
+        if found["methods"] != wanted:
+            problems.append(f"{pte.name} has methods {found['methods']}, expected {wanted}")
         if not contains(pte, DELEGATE):
             problems.append(f"{pte.name} has no NeuropilotBackend delegate")
-    return {"kind": "structural", "passed": not problems, "problems": problems, "methods": methods}
+    return {
+        "kind": "structural",
+        "passed": not problems,
+        "problems": problems,
+        "methods": methods,
+        "delegate_calls": delegate_calls,
+    }
 
 
 _NEURON_LIB = (
@@ -623,6 +651,8 @@ def run(
                 raise ExportError(f"{examples_dir / relative} lacks the patch third_party/executorch/{GEMMA_PATCH}")
     if kv and KV8_MARKER not in script_text:
         raise ExportError(f"{script} lacks third_party/executorch/patches/mediatek-kv8.patch")
+    if os.environ.get("MTK_SKIP_DIM_ORDER") == "1" and SKIP_DIM_ORDER_MARKER not in script_text:
+        raise ExportError(f"{script} lacks third_party/executorch/patches/mediatek-skip-dim-order.patch")
     if plan.script in ROPE_CONFIGS:
         config_file = examples_dir / "models" / "llm_models" / ROPE_CONFIGS[plan.script]
         if ROPE_MARKER not in config_file.read_text(encoding="utf-8"):
@@ -839,6 +869,7 @@ def run(
             ),
             "label": f"NeuroPilot {label}, {plan.num_chunks} chunks",
             "kv_bits": kv,
+            "skip_dim_order": os.environ.get("MTK_SKIP_DIM_ORDER") == "1",
             "weights": "gptq" if weights else "round-to-nearest",
             "description": (
                 f"ExecuTorch {tools['executorch']} MediaTek LLM export (`examples/mediatek`, "
