@@ -130,7 +130,7 @@ PER_LAYER_STATE_SCRIPTS = frozenset({"lfm2.py"})
 KV8_MARKER = "quantizer = kv8.quantizer(precision)"
 # third_party/executorch/patches/mediatek-skip-dim-order.patch: MTK_SKIP_DIM_ORDER=1 lowers
 # without dim-order ops, so the prompt graph is one delegate per chunk (finding 52).
-SKIP_DIM_ORDER_MARKER = '_skip_dim_order=os.environ.get("MTK_SKIP_DIM_ORDER") == "1"'
+SKIP_DIM_ORDER_MARKER = 'skip_dim_order = os.environ.get("MTK_SKIP_DIM_ORDER") == "1"'
 KV8_SCRIPTS = ("qwen.py", "llama.py", "gemma.py", "lfm2.py")
 
 
