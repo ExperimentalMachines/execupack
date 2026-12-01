@@ -321,7 +321,10 @@ calling ExecuTorch's own script in compile-only mode:
   published to `mtk/mt6989/` as `*-neuropilot-a16w4kv8-gptq-*`. Each variant's `runner` says
   `cache_type: int8` and lists every cache's scale (`kv_quant`); the OpenWeights engine reads
   only fp32 caches as of this date, so the app lists these bundles before it can run them.
-  Quality on the NPU is unmeasured: the structural check is all a host can do.
+  On a Dimensity 9300+ (finding 53) they load and run with `--cache_type=int8`: about twice the
+  A16W8 decode speed with ~40% less memory, answers matching fp32 on short and long prompts for
+  SmolLM2 and LFM2.5, but Llama-3.2-1B loses long-prompt answers and Qwen3 does not fit that
+  Android 14 tablet's APU memory pool.
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,
