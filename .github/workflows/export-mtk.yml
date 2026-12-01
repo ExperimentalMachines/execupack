@@ -37,7 +37,7 @@ on:
         default: ""
         type: string
       kv_bits:
-        description: "8 for an int8 KV cache (mediatek-kv8.patch), empty for the precision's own"
+        description: "8 for an int8 KV cache (mediatek-kv8.patch), none for the precision's own"
         default: "8"
         type: string
       kv_matmul_bits:
@@ -173,7 +173,8 @@ jobs:
       MTK_MAX_CHUNKS: ${{ inputs.max_chunks || matrix.entry.max_chunks }}
       MTK_PRECISION: ${{ inputs.precision }}
       MTK_PROMPT_TOKENS: ${{ inputs.prompt_tokens }}
-      MTK_KV_BITS: ${{ inputs.kv_bits }}
+      # "none" for the recipe's own cache: a dispatch cannot send an empty value over the default.
+      MTK_KV_BITS: ${{ inputs.kv_bits != 'none' && inputs.kv_bits || '' }}
       MTK_KV_MATMUL_BITS: ${{ inputs.kv_matmul_bits }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

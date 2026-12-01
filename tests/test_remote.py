@@ -89,7 +89,8 @@ def test_the_mediatek_workflow_runs_each_window_on_the_blacksmith_tier_it_was_si
     # The GPTQ codes are solved once and every window's job reads them.
     assert "python -m pipeline mtk-solve" in text
     assert 'echo "MTK_WEIGHTS_FROM=$WORK_DIR/mtk-codes"' in text
-    assert "MTK_KV_BITS: ${{ inputs.kv_bits }}" in text
+    # kv_bits "none" reaches the export as an empty MTK_KV_BITS (a dispatch cannot send an empty input).
+    assert "MTK_KV_BITS: ${{ inputs.kv_bits != 'none' && inputs.kv_bits || '' }}" in text
     assert "timeout-minutes: 350" in text
 
 
