@@ -319,6 +319,7 @@ jobs:
       REPLACE_SHARED: ${{ inputs.replace_shared }}
       PUBLISH_HF: ${{ inputs.publish_hf }}
       PUBLISH_RELEASE: ${{ inputs.publish_release }}
+      SOCS: ${{ inputs.socs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-light
@@ -337,6 +338,13 @@ jobs:
             echo "::error::Set the HF_TOKEN repository secret (write access to the output org)"
             exit 1
           fi
+          # Only the chips named here: an artifact from a reused self-hosted runner has held another
+          # job's chip folder (Azure sweep, 2026-12-02), and one chip's set can be ready before the other's.
+          if [ -z "$SOCS" ]; then
+            echo "::error::name the chips to publish in socs, e.g. [\"MT6989\"]"
+            exit 1
+          fi
+          wanted=" $(python -c 'import json, os; print(" ".join(s.lower() for s in json.loads(os.environ["SOCS"])))') "
           shopt -s nullglob
           # One matching artifact is unpacked into artifacts/ itself, several each into its own folder.
           dirs=(artifacts/mtk-mt*)
@@ -348,6 +356,10 @@ jobs:
           for dir in "${dirs[@]}"; do
             for chip in "$dir"/mtk/*/; do
               target=$(basename "$chip")
+              if [[ "$wanted" != *" $target "* ]]; then
+                echo "skipping $chip: not in socs"
+                continue
+              fi
               if [ "$PUBLISH_HF" = "true" ]; then
                 args=(publish-hf "$dir" --backend mtk --target "$target")
                 [ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)

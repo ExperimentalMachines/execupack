@@ -235,6 +235,9 @@ def test_a_finished_mediatek_run_is_published_from_its_artifacts_with_inputs_onl
     assert "if: ${{ inputs.publish_from_run != '' }}" in job
     assert "${{" not in job.split("run: |", 1)[1]  # no input reaches the shell except through env
     assert "run-id: ${{ inputs.publish_from_run }}" in job and "pattern: mtk-mt*" in job
+    # Only the chips the dispatch names, never whatever chip folders an artifact holds.
+    assert "SOCS: ${{ inputs.socs }}" in job and 'if [ -z "$SOCS" ]' in job
+    assert '[[ "$wanted" != *" $target "* ]]' in job
     assert '[ "$REPLACE_SHARED" = "true" ] && args+=(--replace-shared)' in job
     assert "[ -d artifacts/mtk ] && dirs+=(artifacts)" in job  # a run with one window
     assert 'python -m pipeline publish-release "$dir" --backend mtk --target "$target"' in job
