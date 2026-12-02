@@ -180,7 +180,7 @@ jobs:
     # x86: mtk_converter 8.13.0 is a cp310 x86 build and the NeuroPilot SDK ships x86_64
     # libraries (finding 14). Sized per window by the targets job.
     runs-on: ${{ inputs.runner || matrix.entry.runner }}
-    timeout-minutes: 350
+    timeout-minutes: ${{ inputs.runner && 1440 || 350 }} # a self-hosted machine may be far smaller than the tier
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
