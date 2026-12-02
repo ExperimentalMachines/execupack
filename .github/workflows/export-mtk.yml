@@ -44,6 +44,10 @@ on:
         description: "16 to give attention a 16-bit copy of the 8-bit cache (a fallback for a compiler that refuses 16x8 matmuls); empty to read the cache as it is"
         default: ""
         type: string
+      swap_gib:
+        description: "Swap file size in GiB for every window, overriding the tier's (self-hosted machines with less memory than the tier sized for)"
+        default: ""
+        type: string
       skip_dim_order:
         description: Lower without dim-order ops (mediatek-skip-dim-order.patch), so the prompt graph is one delegate per chunk, not one per layer (findings 52, 60)
         default: true
@@ -89,7 +93,8 @@ jobs:
   targets:
     # Hub metadata only, no model download: it reads a config.json and does arithmetic.
     if: ${{ inputs.publish_from_run == '' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404-arm
+    # With a runner override (self-hosted machines) this light job runs on GitHub's own runner.
+    runs-on: ${{ inputs.runner && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404-arm' }}
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
     outputs:
@@ -196,7 +201,7 @@ jobs:
       # The pipeline itself (fetch, reports, publishing) on the repo's usual Python.
       - uses: ./.github/actions/setup-export
         with:
-          swap-gib: "${{ matrix.entry.swap_gib }}"
+          swap-gib: "${{ inputs.swap_gib || matrix.entry.swap_gib }}"
           requirements: requirements/export-mtk.txt
 
       - name: Name things

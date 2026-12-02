@@ -179,10 +179,14 @@ def run(weight_dir: Path, prompts_file: Path, model_type: str) -> dict:
     sys.modules.setdefault("torchvision", None)
     import torch
     from safetensors.torch import load_file, save_file
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM
+
+    from pipeline.mtk_corpus import _tokenizer
 
     lay = layout(model_type)
-    tokenizer = AutoTokenizer.from_pretrained(weight_dir)
+    # The corpus builder's loader: transformers 4.57 does not know TokenizersBackend, the class
+    # the LFM2.5-2.6B and heretic tokenizer_configs name (MT6989 export runs of 2026-12-02).
+    tokenizer, _ = _tokenizer(weight_dir)
     model = AutoModelForCausalLM.from_pretrained(weight_dir, dtype=torch.float32).eval()
     cfg = model.config
     head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads

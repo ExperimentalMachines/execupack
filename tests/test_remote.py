@@ -239,4 +239,4 @@ def test_a_finished_mediatek_run_is_published_from_its_artifacts_with_inputs_onl
     assert "[ -d artifacts/mtk ] && dirs+=(artifacts)" in job  # a run with one window
     assert 'python -m pipeline publish-release "$dir" --backend mtk --target "$target"' in job
     # and the export jobs stand down
-    assert "    if: ${{ inputs.publish_from_run == '' }}\n    runs-on: blacksmith-2vcpu-ubuntu-2404-arm" in text
+    assert "    if: ${{ inputs.publish_from_run == '' }}\n" in text
