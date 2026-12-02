@@ -226,6 +226,12 @@ jobs:
         env:
           BASE_PYTHON: ${{ steps.mtk-python.outputs.python-path }}
         run: |
+          # setup-python points LD_LIBRARY_PATH at the last Python it set up (3.11); a self-hosted
+          # machine finds 3.10's libpython only through it ("libpython3.10.so.1.0: cannot open
+          # shared object file", Azure run 46818518547). Different sonames, so both can be on it.
+          lib310="$(dirname "$(dirname "$BASE_PYTHON")")/lib"
+          export LD_LIBRARY_PATH="$lib310${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >>"$GITHUB_ENV"
           "$BASE_PYTHON" -m venv "$WORK_DIR/mtk-venv"
           tool_python="$WORK_DIR/mtk-venv/bin/python"
           "$tool_python" -m pip install --quiet --upgrade pip
