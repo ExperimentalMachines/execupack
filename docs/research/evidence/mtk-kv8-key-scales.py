@@ -63,6 +63,7 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--codes", type=Path, help="a pipeline/mtk_gptq.py solve (codes.safetensors)")
     ap.add_argument("--new-tokens", type=int, default=24)
+    ap.add_argument("--needle", type=Path, default=NEEDLE, help="the user turn to ask (default: the 1.3k needle)")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -74,7 +75,7 @@ def main() -> None:
     lay = mtk_kfold.layout(cfg.model_type)
     modeling = importlib.import_module(type(model).__module__)
     samples = [render(tok, p) for p in ALPACA]
-    needle = render(tok, NEEDLE.read_text(encoding="utf-8"))
+    needle = render(tok, args.needle.read_text(encoding="utf-8"))
 
     if args.codes:
         solved, _ = mtk_gptq.read_codes(args.codes / mtk_gptq.CODES_FILE)
