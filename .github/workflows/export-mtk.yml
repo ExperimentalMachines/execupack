@@ -45,8 +45,8 @@ on:
         default: ""
         type: string
       skip_dim_order:
-        description: Lower without dim-order ops (mediatek-skip-dim-order.patch), so the prompt graph is not split into one delegate per layer (finding 52)
-        default: false
+        description: Lower without dim-order ops (mediatek-skip-dim-order.patch), so the prompt graph is one delegate per chunk, not one per layer (findings 52, 60)
+        default: true
         type: boolean
       runner:
         description: "Blacksmith x86 label for every window instead of the one mtk-matrix sizes (Gemma 3's measured peak, 61 GB at 2k, is above its estimate)"

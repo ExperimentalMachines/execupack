@@ -129,7 +129,10 @@ PER_LAYER_STATE_SCRIPTS = frozenset({"lfm2.py"})
 # runner holds the cache in a quarter of the memory. Each chunk's scales land in kv-quant-<i>.json.
 KV8_MARKER = "quantizer = kv8.quantizer(precision)"
 # third_party/executorch/patches/mediatek-skip-dim-order.patch: MTK_SKIP_DIM_ORDER=1 lowers
-# without dim-order ops, so the prompt graph is one delegate per chunk (finding 52).
+# without dim-order ops, so the prompt graph is one delegate per chunk (finding 52). The
+# workflow sets it by default: on a Galaxy Tab S10 Ultra (MT6989, Android 14) Qwen3-0.6B 2k
+# split per layer aborts at load (APU buffer import), and in one delegate per chunk loads in
+# 1.3 s with 0.72 GB of NPU memory, prefills at 659 tok/s and answers the needle (finding 60).
 SKIP_DIM_ORDER_MARKER = 'skip_dim_order = os.environ.get("MTK_SKIP_DIM_ORDER") == "1"'
 KV8_SCRIPTS = ("qwen.py", "llama.py", "gemma.py", "lfm2.py")
 
