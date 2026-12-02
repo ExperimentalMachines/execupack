@@ -42,6 +42,9 @@ else
   other_base=/mnt
 fi
 work_dir="${work_base%/}/execupack-work"
+# A self-hosted machine keeps the last job's work directory (its reports would sit beside this
+# job's: Azure run 46819652031); hosted runners start without one.
+sudo rm -rf /execupack-work /mnt/execupack-work
 sudo mkdir -p "$work_dir"
 sudo chown "$(id -u):$(id -g)" "$work_dir"
 
