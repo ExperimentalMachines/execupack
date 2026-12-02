@@ -341,9 +341,13 @@ calling ExecuTorch's own script in compile-only mode:
   answers on the MT6989 tablet (finding 59). The MT6989 Qwen3, Gemma 3 and Llama builds are
   re-exported and republished with these (`publish_from_run` publishes a run's artifacts with
   `replace_shared` when the embedding changes; an immutable release gets a digest-tagged one).
-  Open: the Android 14 MT6989 tablets' APU import limit (SmolLM2-360M 4k, Llama-1B 4k and
-  Qwen3 do not load), suspected to be finding 52's per-layer prompt delegates (`skip_dim_order`
-  trial); the app's engine still has to read int8 caches, `kv_quant` and `rope_llama3_*`.
+  The Android 14 MT6989 tablets could not load SmolLM2-360M 4k, Llama-1B 4k or Qwen3: finding
+  52's per-layer prompt delegates overflow the APU buffer import. `skip_dim_order` (the default
+  from 362e468) makes every prompt graph one delegate per chunk; Qwen3-0.6B then loads there with
+  0.72 GB of NPU memory and prefills at 659 tok/s (finding 60). Every MediaTek build is to be
+  re-exported with it (the published sets are all per-layer). Open: Gemma 3 4k's 3.3k-token
+  answer on the device; the app's engine still has to read int8 caches, `kv_quant`,
+  `rope_llama3_*` and a head wider than the tokenizer.
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,
