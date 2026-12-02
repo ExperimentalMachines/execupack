@@ -395,8 +395,14 @@ def test_the_lfm2_patch_carries_the_streaming_calibration_the_export_checks_for(
     assert any(line.startswith(export_mtk.STREAMING_MARKER) for line in added)
     lfm = {"architectures": ["Lfm2ForCausalLM"], "model_type": "lfm2", "num_hidden_layers": 16}
     assert plan(config=lfm).script in export_mtk.STREAMING_SCRIPTS
-    # Qwen keeps MediaTek's own script and its Arrow round trip, with the arrays patch.
-    assert plan().script not in export_mtk.STREAMING_SCRIPTS
+    # The other scripts stream the long-context corpus too (mediatek-streaming-calibration.patch).
+    assert plan().script in export_mtk.STREAMING_SCRIPTS
+    streaming = settings.ROOT / "third_party/executorch/patches/mediatek-streaming-calibration.patch"
+    text = streaming.read_text(encoding="utf-8")
+    for script in ("llama.py", "qwen.py", "gemma.py"):
+        assert f"model_export_scripts/{script}" in text
+    added = [line[1:] for line in text.splitlines() if line.startswith("+")]
+    assert sum(line.startswith(export_mtk.STREAMING_MARKER) for line in added) == 3
 
 
 def test_lfm2_conv_layers_carry_their_own_state_and_the_padding_inputs():
@@ -612,7 +618,7 @@ def test_gemma3_is_refused_on_scripts_without_the_two_table_patch(tmp_path, monk
     examples = tmp_path / "mediatek"
     (examples / "model_export_scripts").mkdir(parents=True)
     (examples / "models" / "llm_models").mkdir(parents=True)
-    calibrated = f"{export_mtk.PATCH_MARKER}\n{export_mtk.WRITER_MARKER}\n"
+    calibrated = f"{export_mtk.PATCH_MARKER}\n{export_mtk.WRITER_MARKER}\n{export_mtk.STREAMING_MARKER}\n"
     (examples / "model_export_scripts" / "gemma.py").write_text(calibrated)
     (examples / "models" / "llm_models" / "modeling_gemma.py").write_text("def forward(self, *args): ...\n")
     monkeypatch.setattr(export_mtk.hub, "fetch", lambda model_id, revision: source(model_id))

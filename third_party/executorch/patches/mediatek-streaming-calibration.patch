@@ -1,0 +1,437 @@
+diff --git a/examples/mediatek/aot_utils/llm_utils/streaming_cal.py b/examples/mediatek/aot_utils/llm_utils/streaming_cal.py
+new file mode 100644
+index 0000000..c58eeb4
+--- /dev/null
++++ b/examples/mediatek/aot_utils/llm_utils/streaming_cal.py
+@@ -0,0 +1,77 @@
++# execupack: one-pass calibration over long-context samples for llama.py, qwen.py and gemma.py.
++#
++# MediaTek's scripts calibrate on aot_utils/llm_utils/prompts/alpaca.txt: nine prompts under about
++# sixty tokens, each prepared with every step's full fp32 cache written to an Arrow dataset and read
++# back once per chunk. The activation observers are MinMax (backends/mediatek/quantizer/qconfig.py),
++# so the 16-bit activation ranges, the 8-bit cache's included, are whatever those short prompts
++# reached. A 2k or 4k window then runs positions and cache contents they never saw, and values
++# outside the observed ranges are clipped. Measured on a Galaxy Tab S10 Ultra (docs/research
++# finding 61): SmolLM2-360M W4 A16 KV8 at 4k finds 2 of 12 needles that fp32, the 4-bit weights
++# and the simulated 8-bit cache each find 12 of 12; LFM2.5-1.2B, calibrated this way through
++# lfm2.py, finds 12 of 12.
++#
++# This is lfm2.py's calibrate_streaming for the other scripts: every chunk is prepared first, and
++# each sample (pipeline/mtk_corpus.py: the app's conversations and long documents, up to the
++# window, already rendered in the model's chat template) goes through all of them once. A prompt
++# longer than the prompt graph goes in blocks of max_num_token at advancing positions, the way the
++# runtime feeds it, and every block is observed; the replies after it follow MediaTek's loop.
++# Each chunk's observers see its inputs from the fp32 chunks, as MediaTek's prepared dataset gave
++# them, so the ranges are the same as that path would record from the same samples, with nothing
++# written down.
++
++import json
++
++import torch
++from tqdm import tqdm
++
++
++def load_jsonl(path):
++    """The corpus's samples: token ids already rendered in the chat template, one per line."""
++    with open(path, encoding="utf-8") as f:
++        return [json.loads(line)["input_ids"] for line in f if line.strip()]
++
++
++def run_step(models, prepared, hidden_state, cache, step_inputs):
++    """One step through every chunk: its observers see the inputs, then the fp32 chunk computes
++    the hidden state and the caches the next chunk and the next step read."""
++    with torch.no_grad():
++        for chunk_idx, model in enumerate(models):
++            layers = torch.split(cache[chunk_idx], 1, dim=0)
++            prepared[chunk_idx](hidden_state, *step_inputs, *layers)
++            out = model(hidden_state, *step_inputs, *layers)
++            hidden_state = out[0]
++            cache[chunk_idx] = torch.cat(out[1 : 1 + len(layers)], dim=0).clone()
++    return hidden_state, cache
++
++
++def calibrate(samples, models, prepared, embedding_layer, make_inputs, new_cache,
++              max_cache_size, max_num_token, eos_token_id, response_cap):
++    """make_inputs(seq_length, input_length) -> the chunks' non-cache inputs for that step (the
++    mask or masks and the RoPE table rows); new_cache() -> each chunk's empty stacked cache."""
++    for input_ids in tqdm(samples, desc="Calibrating Model: "):
++        if len(input_ids) + response_cap >= max_cache_size:
++            raise ValueError(
++                f"a {len(input_ids)}-token sample and {response_cap} replies do not fit "
++                f"a {max_cache_size}-token cache"
++            )
++        cache = new_cache()
++        seq_length = 0
++        for start in range(0, len(input_ids), max_num_token):
++            block = torch.tensor([input_ids[start : start + max_num_token]], dtype=torch.int32)
++            hidden_state = embedding_layer(block)
++            input_length = hidden_state.shape[1]
++            logits, cache = run_step(models, prepared, hidden_state, cache,
++                                     make_inputs(seq_length, input_length))
++            seq_length += input_length
++        next_token = torch.argmax(logits[:, -1, :], dim=-1)
++        response_count = 0
++        while True:
++            hidden_state = embedding_layer(next_token[:, None].to(torch.int32))
++            logits, cache = run_step(models, prepared, hidden_state, cache, make_inputs(seq_length, 1))
++            next_token = torch.argmax(logits[:, -1, :], dim=-1)
++            if int(next_token) == int(eos_token_id):
++                break
++            response_count += 1
++            seq_length += 1
++            if response_count == response_cap:
++                break
+diff --git a/examples/mediatek/model_export_scripts/gemma.py b/examples/mediatek/model_export_scripts/gemma.py
+index d9257d1..3d910b9 100644
+--- a/examples/mediatek/model_export_scripts/gemma.py
++++ b/examples/mediatek/model_export_scripts/gemma.py
+@@ -16,6 +16,7 @@ import warnings
+ import torch
+ 
+ from aot_utils.llm_utils import kv8  # execupack
++from aot_utils.llm_utils import streaming_cal  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -426,6 +427,46 @@ def calibrate_model(model, cal_dataset, chunk_idx: str):
+                         )
+ 
+ 
++def prepare_chunk(model, precision, max_num_token, max_cache_size):
++    example_inputs, dynamic_shapes = model.get_example_inputs(
++        max_num_token, max_cache_size, True
++    )
++    print("Getting pre autograd ATen Dialect Graph")
++    pre_autograd_aten_dialect = torch.export.export(
++        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
++    ).module()  # NOTE: Will be replaced with export
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
++    return prepare_pt2e(pre_autograd_aten_dialect, quantizer), example_inputs
++
++
++def calibrate_streaming(
++    samples, models, prepared, embedding_layer, master_rot_emb, master_rot_emb_local, window_size,
++    num_blocks_per_chunk, num_key_value_heads, head_dim, max_cache_size, max_num_token,
++    eos_token_id, response_cap,
++):
++    """execupack: long-context samples through every chunk in one pass (aot_utils/llm_utils/streaming_cal.py),
++    with Gemma 3's two masks and two RoPE tables as prepare_model_inputs builds them."""
++
++    def make_inputs(seq_length, input_length):
++        global_mask = generate_mask(max_cache_size, seq_length, input_length, input_length)
++        pos_emb = master_rot_emb[:, :, seq_length : seq_length + input_length, :]
++        if window_size is None:
++            return global_mask, pos_emb
++        local_mask = generate_mask(
++            max_cache_size, seq_length, input_length, input_length,
++            sliding_window=True, sliding_window_size=window_size,
++        )
++        pos_emb_local = master_rot_emb_local[:, :, seq_length : seq_length + input_length, :]
++        return global_mask, local_mask, pos_emb, pos_emb_local
++
++    streaming_cal.calibrate(
++        samples, models, prepared, embedding_layer, make_inputs,
++        lambda: reset_cache(len(models), num_key_value_heads, num_blocks_per_chunk, head_dim, max_cache_size),
++        max_cache_size, max_num_token, eos_token_id, response_cap,
++    )
++
++
+ def export_to_et_ir(
+     output_folder,
+     exp_name,
+@@ -437,23 +478,17 @@ def export_to_et_ir(
+     export_shapes,
+     platform_b,
+     cal_dataset=None,
++    prepared_graph=None,
+ ):
+     print(f"Exporting Chunk {chunk_idx} to PTE")
+-    example_inputs, dynamic_shapes = model.get_example_inputs(
+-        max_num_token, max_cache_size, True
+-    )
+-    print("Getting pre autograd ATen Dialect Graph")
+-    pre_autograd_aten_dialect = torch.export.export(
+-        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+-    ).module()  # NOTE: Will be replaced with export
+-    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
+-    quantizer = kv8.quantizer(precision)
+-    prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+-    # at this point quant min max are inf
+-    if cal_dataset is not None:
+-        calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
+-    else:
+-        prepared_graph(*example_inputs)  # dummy calibration
++    # execupack: a graph calibrate_streaming has already prepared and calibrated is lowered as it is.
++    if prepared_graph is None:
++        prepared_graph, example_inputs = prepare_chunk(model, precision, max_num_token, max_cache_size)
++        # at this point quant min max are inf
++        if cal_dataset is not None:
++            calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
++        else:
++            prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
+     # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
+     converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+@@ -594,6 +629,33 @@ def main():
+         chunk = chunk.load_weights(state_dict, sum(num_blocks_per_chunk[:chunk_idx]))
+         models.append(chunk)
+ 
++    if args.dataset is not None and args.dataset.endswith(".jsonl"):
++        # execupack: the long-context corpus (pipeline/mtk_corpus.py) calibrates every chunk in
++        # one streaming pass; MediaTek's prepared dataset path stays for a prompts file.
++        master_rot_emb = get_master_rot_emb(config, dtype=torch.float32)
++        window_size = getattr(config, "sliding_window_attention_size", None)
++        master_rot_emb_local = local_rot_emb(config) if config.model_type == "gemma3" else None
++        samples = streaming_cal.load_jsonl(args.dataset)
++        prepared = []
++        for chunk_idx, chunk in enumerate(models):
++            print(f"Preparing Chunk {chunk_idx} for calibration")
++            prepared.append(prepare_chunk(chunk, args.precision, max_num_token, max_cache_size)[0])
++        print(f"Calibrating {len(samples)} samples through {len(models)} chunks...")
++        calibrate_streaming(
++            samples, models, prepared, embedding_layer, master_rot_emb, master_rot_emb_local, window_size,
++            num_blocks_per_chunk, config.num_key_value_heads, head_dim, max_cache_size, max_num_token,
++            torch.tensor(tokenizer.eos_token_id), args.response_cap,
++        )
++        for chunk_idx, chunk in enumerate(models):
++            graph = prepared[chunk_idx]
++            prepared[chunk_idx] = None
++            export_to_et_ir(
++                output_folder, exp_name, chunk, args.precision, max_num_token, max_cache_size,
++                chunk_idx, export_shapes, platform_b, prepared_graph=graph,
++            )
++            del graph
++        return
++
+     cal_dataset = None
+     if args.dataset is not None:
+         cal_dataset = load_dataset("text", data_files=args.dataset, split="train")
+diff --git a/examples/mediatek/model_export_scripts/llama.py b/examples/mediatek/model_export_scripts/llama.py
+index 76065bf..cfd2df7 100644
+--- a/examples/mediatek/model_export_scripts/llama.py
++++ b/examples/mediatek/model_export_scripts/llama.py
+@@ -16,6 +16,7 @@ import warnings
+ import torch
+ 
+ from aot_utils.llm_utils import kv8  # execupack
++from aot_utils.llm_utils import streaming_cal  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -355,6 +356,36 @@ def calibrate_model(model, cal_dataset, chunk_idx: str):
+                     model(inputs_embeds, mask, pos_emb, *torch.split(cache, 1, dim=0))
+ 
+ 
++def prepare_chunk(model, precision, max_num_token, max_cache_size):
++    example_inputs, dynamic_shapes = model.get_example_inputs(
++        max_num_token, max_cache_size, True
++    )
++    print("Getting pre autograd ATen Dialect Graph")
++    pre_autograd_aten_dialect = torch.export.export(
++        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
++    ).module()  # NOTE: Will be replaced with export
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
++    return prepare_pt2e(pre_autograd_aten_dialect, quantizer), example_inputs
++
++
++def calibrate_streaming(
++    samples, models, prepared, embedding_layer, master_rot_emb, num_blocks_per_chunk,
++    num_key_value_heads, head_dim, max_cache_size, max_num_token, eos_token_id, response_cap,
++):
++    """execupack: long-context samples through every chunk in one pass (aot_utils/llm_utils/streaming_cal.py)."""
++
++    def make_inputs(seq_length, input_length):
++        mask = generate_mask(max_cache_size, seq_length, input_length, input_length)
++        return mask, master_rot_emb[:, :, seq_length : seq_length + input_length, :]
++
++    streaming_cal.calibrate(
++        samples, models, prepared, embedding_layer, make_inputs,
++        lambda: reset_cache(len(models), num_key_value_heads, num_blocks_per_chunk, head_dim, max_cache_size),
++        max_cache_size, max_num_token, eos_token_id, response_cap,
++    )
++
++
+ def export_to_et_ir(
+     output_folder,
+     exp_name,
+@@ -366,23 +397,17 @@ def export_to_et_ir(
+     export_shapes,
+     platform_b,
+     cal_dataset=None,
++    prepared_graph=None,
+ ):
+     print(f"Exporting Chunk {chunk_idx} to PTE")
+-    example_inputs, dynamic_shapes = model.get_example_inputs(
+-        max_num_token, max_cache_size, True
+-    )
+-    print("Getting pre autograd ATen Dialect Graph")
+-    pre_autograd_aten_dialect = torch.export.export(
+-        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+-    ).module()  # NOTE: Will be replaced with export
+-    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
+-    quantizer = kv8.quantizer(precision)
+-    prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+-    # at this point quant min max are inf
+-    if cal_dataset is not None:
+-        calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
+-    else:
+-        prepared_graph(*example_inputs)  # dummy calibration
++    # execupack: a graph calibrate_streaming has already prepared and calibrated is lowered as it is.
++    if prepared_graph is None:
++        prepared_graph, example_inputs = prepare_chunk(model, precision, max_num_token, max_cache_size)
++        # at this point quant min max are inf
++        if cal_dataset is not None:
++            calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
++        else:
++            prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
+     # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
+     converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+@@ -523,6 +548,31 @@ def main():
+         chunk = chunk.load_weights(state_dict, sum(num_blocks_per_chunk[:chunk_idx]))
+         models.append(chunk)
+ 
++    if args.dataset is not None and args.dataset.endswith(".jsonl"):
++        # execupack: the long-context corpus (pipeline/mtk_corpus.py) calibrates every chunk in
++        # one streaming pass; MediaTek's prepared dataset path stays for a prompts file.
++        master_rot_emb = get_master_rot_emb(config, dtype=torch.float32)
++        samples = streaming_cal.load_jsonl(args.dataset)
++        prepared = []
++        for chunk_idx, chunk in enumerate(models):
++            print(f"Preparing Chunk {chunk_idx} for calibration")
++            prepared.append(prepare_chunk(chunk, args.precision, max_num_token, max_cache_size)[0])
++        print(f"Calibrating {len(samples)} samples through {len(models)} chunks...")
++        calibrate_streaming(
++            samples, models, prepared, embedding_layer, master_rot_emb, num_blocks_per_chunk,
++            config.num_key_value_heads, head_dim, max_cache_size, max_num_token,
++            torch.tensor(tokenizer.eos_token_id), args.response_cap,
++        )
++        for chunk_idx, chunk in enumerate(models):
++            graph = prepared[chunk_idx]
++            prepared[chunk_idx] = None
++            export_to_et_ir(
++                output_folder, exp_name, chunk, args.precision, max_num_token, max_cache_size,
++                chunk_idx, export_shapes, platform_b, prepared_graph=graph,
++            )
++            del graph
++        return
++
+     cal_dataset = None
+     if args.dataset is not None:
+         cal_dataset = load_dataset("text", data_files=args.dataset, split="train")
+diff --git a/examples/mediatek/model_export_scripts/qwen.py b/examples/mediatek/model_export_scripts/qwen.py
+index b8d3f6a..1ee0b1e 100644
+--- a/examples/mediatek/model_export_scripts/qwen.py
++++ b/examples/mediatek/model_export_scripts/qwen.py
+@@ -16,6 +16,7 @@ import warnings
+ import torch
+ 
+ from aot_utils.llm_utils import kv8  # execupack
++from aot_utils.llm_utils import streaming_cal  # execupack
+ from aot_utils.llm_utils.preformatter import Preformatter
+ from aot_utils.llm_utils.sanity_checks import (
+     check_all_chunks_same_num_layer,
+@@ -356,6 +357,36 @@ def calibrate_model(model, cal_dataset, chunk_idx: str):
+                     model(inputs_embeds, mask, pos_emb, *torch.split(cache, 1, dim=0))
+ 
+ 
++def prepare_chunk(model, precision, max_num_token, max_cache_size):
++    example_inputs, dynamic_shapes = model.get_example_inputs(
++        max_num_token, max_cache_size, True
++    )
++    print("Getting pre autograd ATen Dialect Graph")
++    pre_autograd_aten_dialect = torch.export.export(
++        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
++    ).module()  # NOTE: Will be replaced with export
++    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
++    quantizer = kv8.quantizer(precision)
++    return prepare_pt2e(pre_autograd_aten_dialect, quantizer), example_inputs
++
++
++def calibrate_streaming(
++    samples, models, prepared, embedding_layer, master_rot_emb, num_blocks_per_chunk,
++    num_key_value_heads, head_dim, max_cache_size, max_num_token, eos_token_id, response_cap,
++):
++    """execupack: long-context samples through every chunk in one pass (aot_utils/llm_utils/streaming_cal.py)."""
++
++    def make_inputs(seq_length, input_length):
++        mask = generate_mask(max_cache_size, seq_length, input_length, input_length)
++        return mask, master_rot_emb[:, :, seq_length : seq_length + input_length, :]
++
++    streaming_cal.calibrate(
++        samples, models, prepared, embedding_layer, make_inputs,
++        lambda: reset_cache(len(models), num_key_value_heads, num_blocks_per_chunk, head_dim, max_cache_size),
++        max_cache_size, max_num_token, eos_token_id, response_cap,
++    )
++
++
+ def export_to_et_ir(
+     output_folder,
+     exp_name,
+@@ -367,23 +398,17 @@ def export_to_et_ir(
+     export_shapes,
+     platform_b,
+     cal_dataset=None,
++    prepared_graph=None,
+ ):
+     print(f"Exporting Chunk {chunk_idx} to PTE")
+-    example_inputs, dynamic_shapes = model.get_example_inputs(
+-        max_num_token, max_cache_size, True
+-    )
+-    print("Getting pre autograd ATen Dialect Graph")
+-    pre_autograd_aten_dialect = torch.export.export(
+-        model, example_inputs, dynamic_shapes=dynamic_shapes, strict=True
+-    ).module()  # NOTE: Will be replaced with export
+-    # execupack: MTK_KV_BITS=8 keeps the KV cache in 8 bits (aot_utils/llm_utils/kv8.py).
+-    quantizer = kv8.quantizer(precision)
+-    prepared_graph = prepare_pt2e(pre_autograd_aten_dialect, quantizer)
+-    # at this point quant min max are inf
+-    if cal_dataset is not None:
+-        calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
+-    else:
+-        prepared_graph(*example_inputs)  # dummy calibration
++    # execupack: a graph calibrate_streaming has already prepared and calibrated is lowered as it is.
++    if prepared_graph is None:
++        prepared_graph, example_inputs = prepare_chunk(model, precision, max_num_token, max_cache_size)
++        # at this point quant min max are inf
++        if cal_dataset is not None:
++            calibrate_model(prepared_graph, cal_dataset, str(chunk_idx))
++        else:
++            prepared_graph(*example_inputs)  # dummy calibration
+     converted_graph = convert_pt2e(prepared_graph, fold_quantize=False)
+     # execupack: with MTK_KV_BITS=8 the cache inputs and outputs become int8 tensors.
+     converted_graph, kv_io = kv8.int8_cache_io(converted_graph)
+@@ -524,6 +549,31 @@ def main():
+         chunk = chunk.load_weights(state_dict, sum(num_blocks_per_chunk[:chunk_idx]))
+         models.append(chunk)
+ 
++    if args.dataset is not None and args.dataset.endswith(".jsonl"):
++        # execupack: the long-context corpus (pipeline/mtk_corpus.py) calibrates every chunk in
++        # one streaming pass; MediaTek's prepared dataset path stays for a prompts file.
++        master_rot_emb = get_master_rot_emb(config, dtype=torch.float32)
++        samples = streaming_cal.load_jsonl(args.dataset)
++        prepared = []
++        for chunk_idx, chunk in enumerate(models):
++            print(f"Preparing Chunk {chunk_idx} for calibration")
++            prepared.append(prepare_chunk(chunk, args.precision, max_num_token, max_cache_size)[0])
++        print(f"Calibrating {len(samples)} samples through {len(models)} chunks...")
++        calibrate_streaming(
++            samples, models, prepared, embedding_layer, master_rot_emb, num_blocks_per_chunk,
++            config.num_key_value_heads, head_dim, max_cache_size, max_num_token,
++            torch.tensor(tokenizer.eos_token_id), args.response_cap,
++        )
++        for chunk_idx, chunk in enumerate(models):
++            graph = prepared[chunk_idx]
++            prepared[chunk_idx] = None
++            export_to_et_ir(
++                output_folder, exp_name, chunk, args.precision, max_num_token, max_cache_size,
++                chunk_idx, export_shapes, platform_b, prepared_graph=graph,
++            )
++            del graph
++        return
++
+     cal_dataset = None
+     if args.dataset is not None:
+         cal_dataset = load_dataset("text", data_files=args.dataset, split="train")

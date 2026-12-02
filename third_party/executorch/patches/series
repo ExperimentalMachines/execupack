@@ -6,3 +6,4 @@ mediatek-lfm2.patch
 mediatek-rope-theta.patch
 mediatek-kv8.patch
 mediatek-skip-dim-order.patch
+mediatek-streaming-calibration.patch

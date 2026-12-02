@@ -108,11 +108,15 @@ GEMMA3_MARKERS = {
     ),
     "model_export_scripts/gemma.py": "def local_rot_emb(config):",
 }
-# third_party/executorch/patches/mediatek-lfm2.patch: lfm2.py calibrates every chunk in one
-# streaming pass over the long-context corpus (pipeline/mtk_corpus.py) and keeps no step, so
-# the Arrow round trip and the arrays patch do not apply to it.
+# third_party/executorch/patches/mediatek-lfm2.patch and mediatek-streaming-calibration.patch:
+# every script calibrates every chunk in one streaming pass over the long-context corpus
+# (pipeline/mtk_corpus.py) and keeps no step, so the Arrow round trip and the arrays patch do not
+# apply. MediaTek's own nine short prompts left llama.py, qwen.py and gemma.py's 16-bit
+# activation ranges at what sixty-token prompts reach: on a Galaxy Tab S10 Ultra SmolLM2-360M at
+# 4k found 2 of 12 needles that fp32 and its own 4-bit weights with the 8-bit cache find 12 of
+# 12, while LFM2.5-1.2B, calibrated on the corpus, found 12 of 12 (docs/research finding 61).
 STREAMING_MARKER = "def calibrate_streaming("
-STREAMING_SCRIPTS = frozenset({"lfm2.py"})
+STREAMING_SCRIPTS = frozenset({"lfm2.py", "llama.py", "qwen.py", "gemma.py"})
 # The same patch gives each LFM2 conv layer its own two-position state instead of a
 # window-sized K and V it carried only to hide that state in (62% of the cache on the 1.2B),
 # plus two padding inputs that keep the runner's pads out of the conv (docs/research, finding
