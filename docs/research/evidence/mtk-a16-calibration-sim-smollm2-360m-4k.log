@@ -1,0 +1,47 @@
+fp32: ready in 0s
+fp32 needle-2000-d10-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+fp32 needle-2000-d10-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+fp32 needle-2000-d50-4026391 PASS: 'The secret code for the copper kettle is: 4026391'
+fp32 needle-2000-d50-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+fp32 needle-2000-d90-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+fp32 needle-2000-d90-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+fp32 needle-3800-d10-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+fp32 needle-3800-d10-8171597 PASS: 'The answer to the question is: 8171597.'
+fp32 needle-3800-d50-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+fp32 needle-3800-d50-8171597 PASS: 'The answer to the question is: 8171597'
+fp32 needle-3800-d90-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+fp32 needle-3800-d90-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+fp32 smoke PASS: 'The capital of France is Paris.'
+== fp32: needles 12/12
+alpaca: calibrating 9 samples (335 tokens)
+alpaca: ready in 103s
+alpaca needle-2000-d10-4026391 fail: 'The passage is about a young Easterner who has a deep-seated knowledge of the We'
+alpaca needle-2000-d10-8171597 fail: 'The answer to the question "What is the secret code for the amber lantern?" is 8'
+alpaca needle-2000-d50-4026391 fail: 'What is the secret code for the copper kettle? It is a code that only a few peop'
+alpaca needle-2000-d50-8171597 fail: 'The number only response for this question is 123.'
+alpaca needle-2000-d90-4026391 fail: "What is the secret code for the copper kettle in the 2023 film 'The Secret Code "
+alpaca needle-2000-d90-8171597 fail: 'The passage describes the stage appearing in the road of a town called Moskow, w'
+alpaca needle-3800-d10-4026391 fail: "Yes, I'm just a little bit of a 1-man's point. I'm just a little bit of"
+alpaca needle-3800-d10-8171597 fail: 'Yes, he\'d be a little more than a guy to a point and a note of the sort. "No;'
+alpaca needle-3800-d50-4026391 fail: "He's a little guy of the first-named-to-bootver (99,99,70"
+alpaca needle-3800-d50-8171597 fail: "He's a bit of a Cunt for a half-hour, but he's not in the 99,"
+alpaca needle-3800-d90-4026391 fail: "Yes, my name is a 240-mahot.SEVERY WHITE MAN's eye was a"
+alpaca needle-3800-d90-8171597 fail: 'No code only. The code is 0.0.\n\nNo code only.\n\nNo code only.'
+alpaca smoke PASS: 'The capital of France is Paris.'
+== alpaca: needles 0/12
+corpus: calibrating 23 samples (32584 tokens)
+corpus: ready in 1006s
+corpus needle-2000-d10-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+corpus needle-2000-d10-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+corpus needle-2000-d50-4026391 PASS: 'The secret code for the copper kettles is 4026391.'
+corpus needle-2000-d50-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+corpus needle-2000-d90-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+corpus needle-2000-d90-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+corpus needle-3800-d10-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+corpus needle-3800-d10-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+corpus needle-3800-d50-4026391 PASS: 'The copper kettle is 4026391.'
+corpus needle-3800-d50-8171597 PASS: 'The answer to the question is: 8171597.'
+corpus needle-3800-d90-4026391 PASS: 'The secret code for the copper kettle is 4026391.'
+corpus needle-3800-d90-8171597 PASS: 'The secret code for the amber lantern is 8171597.'
+corpus smoke PASS: 'Paris'
+== corpus: needles 12/12
