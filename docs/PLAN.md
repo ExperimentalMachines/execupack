@@ -344,10 +344,18 @@ calling ExecuTorch's own script in compile-only mode:
   The Android 14 MT6989 tablets could not load SmolLM2-360M 4k, Llama-1B 4k or Qwen3: finding
   52's per-layer prompt delegates overflow the APU buffer import. `skip_dim_order` (the default
   from 362e468) makes every prompt graph one delegate per chunk; Qwen3-0.6B then loads there with
-  0.72 GB of NPU memory and prefills at 659 tok/s (finding 60). Every MediaTek build is to be
-  re-exported with it (the published sets are all per-layer). Open: Gemma 3 4k's 3.3k-token
-  answer on the device; the app's engine still has to read int8 caches, `kv_quant`,
-  `rope_llama3_*` and a head wider than the tokenizer.
+  0.72 GB of NPU memory and prefills at 659 tok/s (finding 60). MediaTek's `alpaca.txt`
+  calibration (nine prompts under 90 tokens) clipped the query's RoPE sine term at long
+  positions, so every non-LFM build lost long-prompt answers (finding 61); `llama.py`,
+  `qwen.py` and `gemma.py` now calibrate on the long-context corpus in one streaming pass, as
+  `lfm2.py` did. The MT6989 Qwen3, Llama, Gemma 3 and SmolLM2 sets were re-exported with both
+  changes and republished on 2026-12-03, after the tablet found the long needles for SmolLM2,
+  Qwen3-0.6B, Gemma 3 1B (4k included) and Qwen3-1.7B 2k. Llama-3.2-1B still loses about half
+  of them, and that is its int4 weights: the host model with the same GPTQ codes loses them
+  too (finding 62). The MT6991 re-exports are built but not published. Open: a finer weight
+  scheme for Llama-3.2-1B; the tablet run of Qwen3-1.7B 4k, Llama-3.2-3B and both Qwen3-4B
+  builds; the app's engine still has to read int8 caches, `kv_quant`, `rope_llama3_*` and a
+  head wider than the tokenizer.
 - **Qwen2.5 is refused**: MediaTek's runner masks with an additive -100, which Qwen2.5's
   unnormalised attention scores leak through (fp32 KL 0.013, 98% top-1, exact at -10000).
   The constant is the runner's, and a larger one stretches the 16-bit range of the scores,

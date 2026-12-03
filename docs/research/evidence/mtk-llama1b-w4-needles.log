@@ -1,0 +1,32 @@
+# Llama-3.2-1B-Instruct MT6989 W4 A16 KV8 (run 46950721339, corpus calibration) on a Galaxy Tab S10 Ultra SM-X920 (MT6989), 2026-12-03.
+# Same prompt ids on Colab (T4, host_ref2.py): fp32 = unquantized HF model; w4 = the build's GPTQ codes (artifact mtk-gptq-46485359647), fp32 cache; w4kv8 = w4 with the simulated 8-bit cache.
+# Columns: window | needle (tokens-depth-code) | tablet | fp32 | w4 | w4kv8, each Y/n (code found) and the first 22 characters of the answer.
+2k | 1000-d10-4026391 | Y 'The secret code for th' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>'
+2k | 1000-d10-8171597 | Y 'The secret code for th' | Y '8171597<|eot_id|>' | Y 'The secret code for th' | Y '8171597<|eot_id|>'
+2k | 1000-d50-4026391 | Y '4026391<|eot_id|><|sta' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>'
+2k | 1000-d50-8171597 | Y '8171597<|eot_id|><|sta' | Y '8171597<|eot_id|>' | n 'The secret code for th' | n 'The secret code is 817'
+2k | 1000-d90-4026391 | Y 'The secret code for th' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | n '4026<|eot_id|>'
+2k | 1000-d90-8171597 | n 'The secret code for th' | Y '8171597<|eot_id|>' | Y 'The secret code for th' | n 'The secret code for th'
+2k | 1850-d10-4026391 | n '4024<|eot_id|><|start_' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>'
+2k | 1850-d10-8171597 | Y 'The secret code for th' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>'
+2k | 1850-d50-4026391 | n 'The secret code for th' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>'
+2k | 1850-d50-8171597 | n 'The secret code for th' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>'
+2k | 1850-d90-4026391 | n 'I cannot provide infor' | Y '4026391<|eot_id|>' | n '4026<|eot_id|>' | n '4026<|eot_id|>'
+2k | 1850-d90-8171597 | Y 'The secret code for th' | Y '8171597<|eot_id|>' | n '817<|eot_id|>' | n '817<|eot_id|>'
+4k | 2000-d10-4026391 | n '402<|eot_id|><|start_h' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | n '4026<|eot_id|>'
+4k | 2000-d10-8171597 | Y 'The secret code for th' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>' | n '817<|eot_id|>'
+4k | 2000-d50-4026391 | Y '4026391<|eot_id|><|sta' | Y '4026391<|eot_id|>' | n '4023<|eot_id|>' | n '4001<|eot_id|>'
+4k | 2000-d50-8171597 | Y '8171597<|eot_id|><|sta' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>' | n '8<|eot_id|>'
+4k | 2000-d90-4026391 | Y '4026391<|eot_id|><|sta' | Y '4026391<|eot_id|>' | Y '4026391<|eot_id|>' | n '4026<|eot_id|>'
+4k | 2000-d90-8171597 | Y '8171597<|eot_id|><|sta' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>' | Y '8171597<|eot_id|>'
+4k | 3800-d10-4026391 | n 'The passage appears to' | Y '4026391<|eot_id|>' | n 'I can provide you with' | Y 'The secret code for th'
+4k | 3800-d10-8171597 | n 'The passage appears to' | Y '8171597<|eot_id|>' | n 'I can provide you with' | Y 'The secret code for th'
+4k | 3800-d50-4026391 | n 'This passage appears t' | Y '4026391<|eot_id|>' | n 'I cannot provide the s' | n 'There is no secret cod'
+4k | 3800-d50-8171597 | n 'The passage appears to' | Y '8171597<|eot_id|>' | n 'I can provide you with' | Y 'The secret code for th'
+4k | 3800-d90-4026391 | n 'The secret code for th' | Y '4026391<|eot_id|>' | n 'I can try to help you ' | n 'The passage provided d'
+4k | 3800-d90-8171597 | Y 'The secret code for th' | Y '8171597<|eot_id|>' | n 'I can try to provide i' | n 'I can try to provide t'
+
+# score2.py mt6989-v2 (fid top-1 agreement over 16 positions, log-p gap in nats)
+| model | window | needles: tablet / fp32 / w4 / w4kv8 | top-1: tablet~fp32 | w4~fp32 | w4kv8~w4 | tablet~w4kv8 | log-p gap tablet vs fp32 / w4 vs fp32 |
+| Llama-3.2-1B-Instruct | 2k | 7 / 12 / 9 / 7 of 12 | 0.25 | 0.19 | 0.69 | 0.50 | 2.26 / 1.95 |
+| Llama-3.2-1B-Instruct | 4k | 6 / 12 / 5 / 4 of 12 | 0.25 | 0.31 | 0.75 | 0.62 | 3.00 / 1.26 |
