@@ -33,8 +33,8 @@ NOTICES = {
         "Copyright © Meta Platforms, Inc. All Rights Reserved.\n"
     ),
     # Gemma Terms of Use, section 3.1.
-    "gemma3": ("Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms\n"),
-    "gemma2": ("Gemma is provided under and subject to the Gemma Terms of Use found at ai.google.dev/gemma/terms\n"),
+    "gemma3": ("Gemma is provided under and subject to the Gemma Terms of Use found at gemma.ai/resources/terms\n"),
+    "gemma2": ("Gemma is provided under and subject to the Gemma Terms of Use found at gemma.ai/resources/terms\n"),
 }
 BUILT_WITH = {"llama32": "Built with Llama"}
 
